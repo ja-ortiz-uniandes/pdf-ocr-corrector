@@ -105,6 +105,8 @@ body { display: flex; flex-direction: column; }
 }
 .banner.err { background: #3a1f1f; color: #f3b3b3; }
 .banner.ok { background: #1d3326; color: #b6e7c9; }
+.updatebar:not([hidden]) { display: flex; align-items: center; gap: 10px; }
+.updatebar a { color: inherit; }
 
 /* ---------------- layout ---------------- */
 

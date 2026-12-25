@@ -1,0 +1,8 @@
+# What the start scripts download into .runtime/env on the first run.
+# The Python packages themselves are listed in requirements.txt.
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - tesseract=5   # includes every language
+  - uv            # installs requirements.txt

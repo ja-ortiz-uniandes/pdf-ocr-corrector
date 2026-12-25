@@ -348,6 +348,10 @@ ok(doc.querySelector('.card textarea').value === 'TYPED WHILE BUSY',
   `the typed text survives the OCR reply (got "${doc.querySelector('.card textarea').value}")`);
 stub.ocrDelay = 0;
 
+[...doc.querySelectorAll('.card-head button')].find((b) => b.textContent === 'Re-OCR').click();
+await tick(40);
+ok(doc.querySelector('.card textarea').value === OCR_TEXT, 'but Re-OCR replaces it when asked to');
+
 group('a fresh region still takes the OCR result');
 while (doc.querySelector('.card-head .del')) doc.querySelector('.card-head .del').click();
 window.addBox({ x0: 0.1, y0: 0.3, x1: 0.9, y1: 0.4 });
@@ -488,6 +492,187 @@ const titles = outlines().map((o) => o.title).join(' | ');
 ok(!/OLD DOC SPAN/.test(titles),
   'the previous document\'s spans never appear over the new one');
 ok(/NEW DOC SPAN/.test(titles), 'the current document\'s spans are shown');
+
+/* ---- timing: answers that arrive late or while something else is going on ---- */
+
+// Hold back answers for one URL prefix until release() is called.
+const plainFetch = window.fetch;
+function hold(prefix, answer) {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  window.fetch = async (url, opts) => {
+    if (!url.startsWith(prefix)) return plainFetch(url, opts);
+    const res = await plainFetch(url, opts);
+    await gate;
+    return answer ? { ...res, json: async () => answer } : res;
+  };
+  return async () => { window.fetch = plainFetch; release(); await tick(); };
+}
+const state = () => window.eval('state');
+const clearAll = () => {
+  while (doc.querySelector('.card-head .del')) doc.querySelector('.card-head .del').click();
+};
+const pdf = (name) => new window.File([new Uint8Array([1])], name, { type: 'application/pdf' });
+const bannerText = () => doc.getElementById('banner').textContent;
+
+clearAll();
+stub.hiddenSpans = HIDDEN_SPANS;
+await window.loadPdf(pdf('timing.pdf'));
+let release;
+window.addBox({ x0: 0.1, y0: 0.6, x1: 0.7, y1: 0.7 });
+await tick();
+
+group('changes made during a save still count as unsaved');
+release = hold('/api/save');
+doc.getElementById('save').click();
+await tick(10);
+const late = doc.querySelector('.card textarea');
+late.value = 'LATE EDIT';
+late.dispatchEvent(new window.Event('input', { bubbles: true }));
+await release();
+ok(state().saved === false, 'the late edit is not marked as saved');
+ok(/save again/.test(bannerText()), 'the banner says to save again');
+doc.getElementById('save').click();
+await tick();
+ok(state().saved === true, 'an undisturbed save is marked as saved');
+
+release = hold('/api/ocr');
+window.addBox({ x0: 0.1, y0: 0.8, x1: 0.7, y1: 0.9 });
+doc.getElementById('save').click();
+await tick();
+ok(/still being read/.test(bannerText()), 'saving mid-OCR says a region may be missing');
+await release();
+ok(state().saved === false, 'and the region that arrived later counts as unsaved');
+
+group('shortcuts act on the outline just clicked');
+clearAll();
+pointer('pointerdown', outlines()[0], 200, 260);
+pointer('pointerup', overlay, 200, 260);
+doc.querySelector('.card textarea').focus();
+pointer('pointerdown', outlines()[1], 200, 310);
+pointer('pointerup', overlay, 200, 310);
+ok(doc.activeElement.tagName !== 'TEXTAREA', 'the caret leaves the other region');
+key('Delete');
+ok(doc.querySelectorAll('.card')[1].classList.contains('delonly'), 'Delete marks the new region');
+ok(!doc.querySelectorAll('.card')[0].classList.contains('delonly'), 'and not the old one');
+clearAll();
+pointer('pointerdown', outlines()[0], 200, 260);
+pointer('pointerup', overlay, 200, 260);
+doc.getElementById('showhidden').focus();
+key('Delete');
+ok(doc.querySelector('.card').classList.contains('delonly'), 'Delete works after using a tick box');
+
+group('repeated text and late answers from another file');
+clearAll();
+const twice = { spans: [0.1, 0.5].map((y) => ({ text: 'Total due', mode: 3, kind: 'invisible',
+  rect: { x0: 0.1, y0: y, x1: 0.4, y1: y + 0.03 } })), untraceable_chars: 0 };
+release = hold('/api/hidden/', twice);
+const firstLoad = window.loadPdf(pdf('first.pdf'));
+await firstLoad;
+const releaseFirst = release;
+window.fetch = async (url, opts) => {
+  const res = await plainFetch(url, opts);
+  return url === '/api/upload'
+    ? { ...res, json: async () => ({ ...(await res.json()), doc_id: 'b'.repeat(32) }) } : res;
+};
+await window.loadPdf(pdf('second.pdf'));
+await tick();
+await releaseFirst();
+ok(state().hidden[0].text === HIDDEN_SPANS[0].text, 'outlines of the first file are ignored');
+
+release = hold('/api/hidden/', twice);
+await window.loadPdf(pdf('twice.pdf'));
+await release();
+pointer('pointerdown', outlines()[0], 100, 110);
+pointer('pointerup', overlay, 100, 110);
+ok(doc.querySelectorAll('.hx.used').length === 1, 'only the clicked copy is marked as used');
+pointer('pointerdown', outlines()[1], 100, 510);
+pointer('pointerup', overlay, 100, 510);
+ok(doc.querySelectorAll('.card').length === 2, 'the second copy gets its own region');
+
+group('the panel shows everything a save will delete');
+clearAll();
+release = hold('/api/ocr', { text: 'Invoice', existing_invisible_text: 'Invoice total due',
+  existing_invisible_sticks_out: true, existing_kept_text: 'NEIGHBOUR', existing_visible_text: '' });
+window.addBox({ x0: 0.1, y0: 0.2, x1: 0.2, y1: 0.25 });
+await release();
+ok(/continues outside your box.*Invoice total due/.test(doc.querySelector('.card').textContent),
+  'text outside the box is announced');
+ok(/will be kept: NEIGHBOUR/.test(doc.querySelector('.card').textContent),
+  'and so is text that stays');
+
+/* ---- the update bar ---- */
+
+const bar = doc.getElementById('updatebar');
+const barText = () => doc.getElementById('updatemsg').textContent;
+const updateNow = doc.getElementById('updatenow');
+const health = { boot: 'one', version: '0.2.1' };
+let updateAnswer = { ok: true, status: 200, body: { restarting: true } };
+let reloads = 0;
+window.reloadPage = () => { reloads++; };
+window.eval('state').boot = 'one';
+window.fetch = async (url, opts = {}) => {
+  calls.push({ url, method: opts.method, body: opts.body });
+  const a = url === '/api/update' ? updateAnswer : { ok: true, status: 200, body: health };
+  if (a.gone) throw new TypeError('Failed to fetch');
+  return { ...a, headers: { get: () => 'application/json' }, json: async () => a.body };
+};
+const offer = (extra) => {
+  state().update = { available: true, latest: '0.3.0', current: '0.2.1', installable: true, ...extra };
+  window.showUpdate('Version 0.3.0 is available.', true);
+};
+
+group('the update bar');
+ok(bar.hidden, 'nothing is shown when there is no update');
+offer({ installable: false });
+ok(updateNow.hidden && !bar.hidden, 'a git copy is told about it but gets no button');
+offer();
+ok(!updateNow.hidden, 'other copies get the button');
+doc.getElementById('updatelater').click();
+ok(bar.hidden, 'Later puts the bar away');
+
+group('a failed update leaves everything usable');
+offer();
+state().saved = true;
+updateAnswer = { ok: false, status: 502, body: { message: 'the download was cut short' } };
+updateNow.click();
+await tick();
+ok(/cut short/.test(barText()) && !updateNow.hidden, 'the reason is shown and it can be tried again');
+ok(!state().updating && !doc.querySelector('main').inert, 'the page is usable again');
+
+group('declining to lose unsaved regions cancels the update');
+window.addBox({ x0: 0.1, y0: 0.1, x1: 0.5, y1: 0.2 });
+await tick();
+window.confirm = () => false;
+const posts = () => calls.filter((c) => c.url === '/api/update' && c.method === 'POST').length;
+const postsBefore = posts();
+updateNow.click();
+await tick();
+ok(posts() === postsBefore, 'nothing is requested');
+
+group('a successful update reloads the page once the new version runs');
+window.confirm = () => true;
+updateAnswer = { ok: true, status: 200, body: { restarting: true } };
+updateNow.click();
+await tick();
+ok(JSON.parse(calls.filter((c) => c.method === 'POST').pop().body).version === '0.3.0',
+  'the offered version is the one requested');
+ok(state().updating && doc.querySelector('main').inert, 'the page is locked meanwhile');
+await tick(1100);
+ok(reloads === 0, 'the old version still answering does not count');
+Object.assign(health, { boot: 'two', version: '0.3.0' });
+await tick(1100);
+ok(reloads === 1, 'the new version does');
+
+group('an update that did not take is reported');
+window.setUpdating(false);
+state().boot = 'two';
+offer();
+updateNow.click();
+Object.assign(health, { boot: 'three', version: '0.2.1' });
+await tick(1200);
+ok(reloads === 1 && /could not be installed/.test(barText()), 'it says the old version is still there');
+ok(!state().updating, 'and the page is usable');
 
 console.log(failures === 0
   ? '\nOK - all frontend checks passed'

@@ -12,32 +12,33 @@ end-user view.
 ## Commands
 
 ```bash
-# Run the app (creates .venv and installs deps on first run, then opens a browser)
+# Run the app (first run downloads Python, Tesseract and deps into .runtime, then opens a browser)
 start.bat                    # Windows
 ./start.sh                   # macOS / Linux
 
 # Run the server directly, without the launcher
-.venv/Scripts/python app.py             # Windows
-.venv/bin/python app.py                 # macOS / Linux
+.runtime/env/python app.py             # Windows
+.runtime/env/bin/python app.py                 # macOS / Linux
 
 # Backend tests (OCR tests self-skip when Tesseract is absent)
-.venv/Scripts/python -W ignore::ResourceWarning -m unittest test_app
+.runtime/env/python -W ignore::ResourceWarning -m unittest test_app test_updater
 
 # A single test or class
-.venv/Scripts/python -m unittest test_app.TestInvisibleText.test_rotated_pages_land_on_what_the_user_boxed
-.venv/Scripts/python -m unittest test_app.TestReplaceExistingText
+.runtime/env/python -m unittest test_app.TestInvisibleText.test_rotated_pages_land_on_what_the_user_boxed
+.runtime/env/python -m unittest test_app.TestReplaceExistingText
 
-# Regenerate the 3-page test PDF. Pages 1-2 mix a real text layer with an image-only
+# Regenerate the 4-page test PDF. Pages 1-2 mix a real text layer with an image-only
 # block; page 3 adds a deliberately garbled INVISIBLE OCR layer over its block, which
-# is the case the `replace` flag exists for. The block's position is hard-coded as
+# is the case the `replace` flag exists for; page 4 buries the same kind of text as
+# plain black text under the image. The block's position is hard-coded as
 # BLOCK_UNROTATED in test_app.py, so changing the layout means updating that constant.
-.venv/Scripts/python make_sample.py
+.runtime/env/python make_sample.py
 
 # Inspect / verify a PDF's text layer after a save
-.venv/Scripts/python check_pdf_text.py "work/<doc_id>/output/<name>_ocr-fixed.pdf" --find "some text"
+.runtime/env/python check_pdf_text.py "work/<doc_id>/output/<name>_ocr-fixed.pdf" --find "some text"
 
 # Why did deletion not remove anything? Show render modes and hidden/visible verdicts
-.venv/Scripts/python check_pdf_text.py "some.pdf" --modes --page 1
+.runtime/env/python check_pdf_text.py "some.pdf" --modes --page 1
 
 # Optional frontend tests (jsdom; the app itself needs no Node.js)
 cd tests/ui && npm install && npm test
@@ -51,7 +52,8 @@ No linter or formatter is configured. Match the surrounding style.
 
 ## Architecture
 
-Four files carry all the logic: `app.py`, `static/app.js`, `static/index.html`, `static/style.css`.
+Four files carry all the logic: `app.py`, `static/app.js`, `static/index.html`, `static/style.css`. (`updater.py`
+only replaces them with newer ones.)
 PyMuPDF (`fitz`) does both page rendering and text insertion, which is why there is no poppler binary,
 no pdf.js, and no reportlab overlay-merge step.
 
@@ -77,7 +79,7 @@ everything looks fine at `/Rotate 0`, which most PDFs use.
 `_rect_from_norm()` produces a **view** rect; `_text_rect()` converts it to unrotated space via
 `page.derotation_matrix`. Lookups and deletion go through `_text_rect()`; anything handed to
 `get_pixmap(clip=...)` must not, and a rect that came from `get_texttrace()` has to be multiplied by
-`page.rotation_matrix` on its way there (`_burial_confirmed`).
+`page.rotation_matrix` on its way there (`_clearing_is_invisible()`).
 
 **Insertion straddles both spaces.** `_insert_invisible_text()` takes the **view** rect, because line
 height and font size have to be fitted to the box the user actually drew: on a rotated page the box's
@@ -101,7 +103,7 @@ Renders **only the clipped region** at up to 900 DPI (never a full-page rasteris
 unsharp mask → optional Otsu binarise → 12px white margin (Tesseract's line finder needs it).
 Returns the OCR text plus a base64 preview of the exact crop that was fed to Tesseract.
 
-Tesseract is located by `TESSERACT_CMD`, then `PATH`, then known Windows/macOS/Linux install paths, so
+Tesseract is located by `TESSERACT_CMD`, then the copy in the packaged build, then the one in `.runtime/env`, then `PATH`, then known Windows/macOS/Linux install paths, so
 it works on Windows even when not on PATH. Absence degrades to HTTP 503 with an actionable message, and
 `_tesseract_info()` feeds the UI banner and language dropdown.
 
@@ -124,7 +126,7 @@ missing one makes deletion look broken:
 | --- | --- | --- |
 | render mode 3 | `type` 3 | hidden (`invisible`) |
 | zero opacity | `opacity` 0 | hidden (`transparent`) |
-| white fill (old OCR tools) | `type` 0, `color` ≈ (1,1,1) | hidden (`white`) |
+| white fill (old OCR tools) | `type` 0, `color` ≈ (1,1,1), **same as white text on a dark background** | hidden (`white`), decided by experiment |
 | painted before the scan image | `type` 0, plain black — **indistinguishable from content** | hidden (`behind image`), decided by experiment |
 | clip-only, render mode 7 | **nothing at all** — the span is absent | hidden, but only reachable via the selection rect |
 | modes 4/5/6 (clip + paint) | `type` 0 or 1 | visible |
@@ -133,46 +135,46 @@ missing one makes deletion look broken:
 scan over it; the text is ordinary black text that nobody can see. Do not try to settle this from
 `get_texttrace()["seqno"]` versus `get_image_info()["number"]` — they are *different sequences* (in the
 sample's page 4 the image's real slot is 8, the gap in the span seqnos, while `number` reports 6). Instead
-`_buried_candidates()` finds spans lying ≥90% inside an image rect and `_burial_confirmed()` clears them on
-a throwaway copy of the file, comparing renders of just that area. The group is tested at once (the common
-scan case); if that fails, spans are probed individually, capped at `MAX_BURIAL_PROBES`. Confirmed spans
-are passed around as a set of `seqno` values (`buried`) that `_region_text`, `_visible_boxes` and
-`_clearable_rects` all accept.
+`_buried_candidates()` finds spans lying ≥90% inside an image rect and `_confirm_buried()` clears them on
+a throwaway copy of the file, comparing renders of just that area. White-filled spans go through the same
+test. Each group is tested at once (the common scan case); if that fails, spans are probed individually,
+capped at `MAX_BURIAL_PROBES`. Confirmed spans are passed around as a set of `seqno` values (`buried`), and
+`_proven_kind(span, buried)` is what decides whether a span may be deleted. `_hidden_kind()` alone is only a
+suspicion for white text.
 
-`_clearable_rects()` then plans the deletion:
+`_targeted_spans()` sorts the hidden lines a selection touches, and `_clearable_rects()` plans the deletion:
 
-- **No visible glyph intersects the selection** (the normal scan case): the selection rect is cleared as
-  a set of horizontal **bands** (`_blanket_bands()`), which is also the only way to reach clip-only
-  mode-7 text.
-- Any hidden span whose bbox overlaps the selection by at least `COVERAGE_TO_DELETE` (20%) is cleared
-  **whole**, including the part outside the selection. Selections never align with the OCR layer's own
-  boxes, so per-glyph deletion left fragments; this is the behaviour users expect.
-- Below the threshold the span is spared, and **its row is carved out of the blanket rect too**. This is
-  the whole reason bands exist: `apply_redactions()` drops every glyph its rectangles touch, so a single
-  blanket rect covering the selection deleted barely clipped neighbours no matter what the threshold
-  said. A 10% clipped line was destroyed exactly like a 30% one, invisibly, since mode-3 glyphs leave the
-  render identical and the guard therefore sees nothing wrong. Redaction is also boundary-inclusive and
-  matches the glyph's **em box**, not the tight bbox `get_texttrace()` reports, so each spared row is
-  padded by `max(2pt, 25% of its height)` — measured: a 12 pt line needs ~2 pt of clearance, a 48 pt line
-  ~12 pt.
-- A hidden span overlapping visible ink is skipped, its row carved out as well, and its `seqno` returned.
-  `_clearable_rects()` returns a **set of seqnos**, not a count, so several boxes on one page that all
-  clip the same spared line report it once (`lines_protected`) instead of once per box.
+- A hidden line at least `COVERAGE_TO_DELETE` (20%) inside the selection is cleared **whole**, including the
+  part outside. Selections never align with the OCR layer's own boxes, so per-glyph deletion left fragments;
+  this is the behaviour users expect. `/api/ocr` reports the whole line for the same reason.
+- Below the threshold the line is kept. One overlapping visible ink is kept too, and its `seqno` returned: a
+  **set**, not a count, so several boxes that clip the same line report it once (`lines_protected`).
+- If no visible glyph intersects the selection (the normal scan case), the selection rect itself is cleared
+  too, which is the only way to reach clip-only mode-7 text. **Lines that must stay are cut out of it first**
+  (`_subtract()`); without that it deletes them regardless of the threshold, and invisibly, so the guard sees
+  nothing wrong. Redaction matches a glyph's **em box**, not the smaller bbox `get_texttrace()` reports, so
+  each cut-out is padded by `max(2pt, 30% of the font size)`.
+- Lines are cleared by `_core_rects()`, thin strips along their middle, never by bbox: glyph boxes of closely
+  set lines overlap, so a bbox takes the neighbouring lines with it.
+- `_off_layer_boxes()` counts text in switched-off layers as visible. It is missing from the render and from
+  `get_texttrace()`, so neither the plan nor the appearance guard would notice losing it.
 
 `_clear_invisible_text()` redacts with `add_redact_annot(rect, fill=False)` +
 `apply_redactions(images=KEEP_IMAGES, graphics=KEEP_GRAPHICS, text=DROP_TEXT)`. **`fill=False` is
 essential** — the default `fill=(1, 1, 1)` paints a white rectangle over the scan.
 
+`apply_redactions()` also deletes every link it touches and applies redactions someone else left pending, and
+neither shows up in a render. `_detach_annots()` therefore takes `/Annots` off the page beforehand, and
+`save()` puts the untouched value back just before writing the file.
+
 Boxes are grouped by page, and a page's redactions are applied **before** any text is inserted; reversing
 that order makes `apply_redactions()` strip the text just written.
 
-**The appearance guard makes the invariant enforced rather than intended.** `_clear_is_invisible()` runs
-the planned clearing on a **throwaway copy** of the original file and compares `VERIFY_DPI` renders; only
-if they match byte for byte is the deletion applied to the live document. Otherwise nothing is deleted,
-`pages_appearance_guarded` is reported, and the correction is still inserted. This covers any future
-classification gap in `_is_hidden()` — a misclassified layer fails closed instead of destroying content.
-`test_appearance_guard_refuses_a_damaging_deletion` monkey-patches `_visible_boxes` to empty to force that
-path.
+**The appearance guard makes the invariant enforced rather than intended.** `_clearing_is_invisible()`
+rehearses each page's deletion on a throwaway copy and compares renders at `VERIFY_DPI`; if they differ,
+nothing is deleted from that page and `pages_appearance_guarded` is reported. The correction is still
+inserted. A misclassified layer therefore fails closed instead of destroying content.
+`test_appearance_guard_refuses_a_damaging_deletion` monkey-patches `_visible_boxes` to empty to force that path.
 
 **Verify-then-apply rather than apply-then-undo, deliberately.** An earlier version cleared the live page
 and put it back afterwards with `delete_page()` + `insert_pdf()`. That produces a *new* page object, which
@@ -183,12 +185,11 @@ rewrites the page's **resources** as well, so the old stream ends up referring t
 exist (`cannot find XObject resource 'fzImg0'`). `TestAppearanceGuardKeepsPageIdentity` asserts the TOC,
 the widget names and the rendered pixels all survive a guarded save.
 
-`chars_removed` is measured with `_chars_in_rects()` over the rects actually handed to
-`apply_redactions()`, before and after. Counting `get_text(clip=selection)` instead under-reported a
-horizontally clipped span (12 of 28 characters) and double-counted two overlapping boxes.
+`chars_removed` compares the whole page's text before and after. Counting `get_text(clip=selection)` instead
+under-reported a horizontally clipped span (12 of 28 characters) and double-counted two overlapping boxes.
 
 `check_pdf_text.py --modes` prints each span's render mode and hidden/visible verdict using the app's own
-`_is_hidden()`, and flags the character-count gap that indicates clip-only text. It is the first thing to
+`_proven_kind()`, and flags the character-count gap that indicates clip-only text. It is the first thing to
 run when deletion appears to do nothing on a real file.
 
 `_region_text()` returns `(visible_text, invisible_text)` for a region, filtered per glyph rather than via
@@ -198,9 +199,9 @@ visible text is kept" independently.
 **What `/api/ocr` promises must be what `/api/save` does.** `_region_text()` qualifies a span on a bare
 `intersects()`, while the save applies `COVERAGE_TO_DELETE` and skips anything overlapping ink, so the UI
 used to offer (pre-checked) deletions that then silently did not happen — `chars_removed: 0` with a banner
-that still said "Saved". `/api/ocr` therefore runs the *same* `_clearable_rects()` plan and reports
-`existing_invisible_text` as only what `_hidden_text_in()` finds inside those rects, with the remainder in
-`existing_invisible_kept` so the card can say that text is being left alone.
+that still said "Saved". Both therefore use `_targeted_spans()`: `/api/ocr` reports the doomed lines as
+`existing_invisible_text` and the spared ones as `existing_kept_text`, and `existing_invisible_sticks_out`
+when a doomed line continues outside the box.
 
 Burial verdicts are memoised in `_BURIED_CACHE` keyed by `(doc_id, page)` and shared by `/api/hidden`,
 `/api/ocr` and `/api/save` via `_confirm_buried_cached()`. `original.pdf` never changes once uploaded, so
@@ -252,7 +253,8 @@ would silently delete the existing layer. Reported separately as `boxes_deleted_
   stay identical to the original.
 - Base-14 Helvetica (`helv`) avoids font embedding but limits the layer to **cp1252**. `_sanitize()` folds
   typographic quotes/dashes and replaces anything unencodable with `?`, returning the dropped characters
-  so the UI can report them. Supporting CJK/Cyrillic/Greek would mean embedding a TTF.
+  so the UI can report them. `insert_text()` writes one byte per character and turns anything above 255 into
+  a dot, so it is handed cp1252 byte values, not the characters. Supporting CJK/Cyrillic/Greek would mean embedding a TTF.
 - `_insert_invisible_text()` writes **one PDF text line per input line**, each sized to fit both its share
   of the box height and the box width, measured in **view** space (see the coordinate contract above).
   Text is fitted to the *box*, not to the ink.
@@ -279,11 +281,10 @@ per page in the frontend (`state.hiddenCache`).
 
 ### Error bodies
 
-An `HTTPException` handler renders every `abort()` as `{"error", "description"}` JSON. The frontend's
-`api()` only parses a body whose content type is JSON and then reads `description`, so with Werkzeug's
-default HTML pages the user saw bare status lines — a password-protected upload reported "BAD REQUEST" —
-while the two hand-written `jsonify` error paths (Tesseract missing, OCR failed) read properly. Keep new
-error paths on `abort()`; they are covered automatically.
+`_api_error()` renders every error under `/api/*` as `{"error", "message"}` JSON, unexpected exceptions
+included, and `api()` in the frontend shows `message` as is. With Werkzeug's default HTML pages the user saw
+bare status lines: a password-protected upload reported "BAD REQUEST". Keep new error paths on `abort()`;
+they are covered automatically.
 
 ### Frontend
 
@@ -314,8 +315,9 @@ caused one bug:
 - `loadHidden()`'s staleness guard checks **document and page**. A new upload resets to page 0, so the
   page alone let a reply about the previous document through, and clicking one of its outlines wrote the
   old file's text at the old file's coordinates into the new file.
-- **OCR replies never overwrite an edited box.** The field stays editable while `b.busy`, so typing can
-  beat the reply; `b.edited` guards the assignment and the raw result is kept in `b.ocrText` for **Re-OCR**.
+- **OCR replies never overwrite what was typed while they were on their way.** The field stays editable
+  while `b.busy`, and `b.edited` guards the assignment. Pressing **Re-OCR** clears that flag first, since it is
+  a request for the reading.
 - **A gesture must be torn down on `pointercancel` / `lostpointercapture`** (`endDrag()`), not only on
   `pointerup`. A stale non-null `drag` turned the next plain click into the end of the abandoned drag and
   created a phantom region that ran OCR and was written on save. `.overlay` also sets `touch-action: none`
@@ -325,11 +327,21 @@ caused one bug:
 exactly these behaviours. It loads the script via an injected inline `<script>` with
 `runScripts: 'dangerously'`, because `window.eval()` keeps strict-mode function declarations off `window`.
 
+**Late answers.** Every edit must call `touch()`, which bumps `state.revision`; a save only marks the work as
+saved if the revision has not moved since it started. Answers from `/api/ocr` and `/api/hidden` are dropped if
+their region or document is gone. `leaveField()` blurs the active field when an outline or box is clicked, or
+`Delete` would act on that field.
+
 ## Launcher conventions
 
 `app.py` opens the browser (via `threading.Timer`), not the shell scripts — one code path for all
-platforms, and it fires after the server is listening. First-run dependency install is guarded by a
-`.venv/.deps-installed` stamp; delete `.venv` to force a clean reinstall.
+platforms, and it fires after the server is listening.
+
+**Self-contained by design: the user installs nothing.** On the first run `start.sh` / `start.bat` fetch a
+pinned, checksummed micromamba, use it to put Python, Tesseract and uv (`environment.yml`) in `.runtime/env`,
+then uv installs `requirements.txt` there. Nothing may be written outside the project folder, which is why
+`HOME` and the caches are redirected. Each step leaves a copy of the list it installed in `.runtime/env`, so
+an interrupted setup or an edited list reruns it. Keep both scripts in step. Delete `.runtime` to start over.
 
 `start.command` exists because macOS Finder opens a double-clicked `.sh` in an editor. `.gitattributes`
 forces LF on `*.sh`/`*.command` (CRLF yields `bad interpreter: /usr/bin/env bash^M`) and CRLF on `*.bat`;
@@ -343,13 +355,30 @@ release.yml` fires on `v*.*.*` tags, checks the tag against `VERSION` (fails the
 publishes a GitHub Release with auto-generated notes. There is no separate "cut a release" step beyond
 tagging.
 
-`_check_update()` in `app.py` hits `GET /repos/<repo>/releases/latest` unauthenticated at startup and
-compares `tag_name` against `VERSION`; the result is cached once (`_UPDATE_INFO`) and served from
-`/api/health`, which the frontend turns into a banner. This degrades the same way `_tesseract_info()`
-does: any network failure, timeout, or non-200 (including the 404 GitHub returns for a private repo's
-releases without auth) is swallowed and just means no banner — never a startup failure. **The update
-banner is a no-op while the repo is private**; it only does anything once the repo is public, since a
-local-only tool shipping a token to read a private repo's releases isn't worth the risk.
+### One-click updates (`updater.py`)
+
+`GET /api/update` asks GitHub for the latest release and `POST /api/update` installs it. The check runs when
+the page asks, not on the startup path, and any failure just means no offer. Its docstring explains the two
+ways of installing; the rules that are easy to break:
+
+- **Nothing is touched until the download has been unpacked in `.update/` and checked** (complete, and its
+  `VERSION` is the one offered). `swap()` puts everything back if it fails midway. The packaged build also
+  has to start (`--version`) before the old one makes way for it.
+- `KEEP` lists what a download may never replace: `work/`, `.runtime/` and the like. Other files are replaced
+  one at a time, so anything of the user's in the same folders stays.
+- A git checkout is never updated in place, since it may hold unfinished work.
+- The app restarts on the same port. That needs the server's socket not to be inherited (Flask makes it
+  inheritable) and `SO_REUSEADDR` in `_pick_port()`. The page waits for `boot` in `/api/health` to change, then
+  compares versions, so an update that did not take is reported rather than waited for.
+- In `start.bat`, starting the app and what follows it must stay on **one line**: the file is replaced while it
+  runs, and cmd reads batch files as it goes.
+- The new version performs the final swap of a packaged build, so changes to `finish_update()` apply from the
+  release that contains them. `_hand_over()` belongs to the old one, so keep `--finish-update <folder>` working.
+- Source updates use GitHub's own zip of the tag. Files it needs (`needed` in `_download()`) cannot be renamed
+  without stranding the installed copies.
+
+`test_updater.py` covers all of this against a local stand-in for GitHub. The Windows parts (`start.bat`, the
+restart in a new window, replacing a running exe) have not been run on Windows yet.
 
 ### Portable, zero-install builds (`packaging/`)
 
@@ -461,4 +490,5 @@ the plaintext changed, and commits the result itself.
 This repository lives under the `ja-ortiz-uniandes` GitHub account while the machine's default `gh`
 account is a different one. `.git/config` carries a repo-local credential helper that fetches the right
 token from the `gh` keyring, so `git` fetch/push work without `gh auth switch`. Note that `gh` CLI
-commands still act as the globally active account and will 404 on this private repo unless switched.
+commands still act as the globally active account, so anything beyond reading this public repo needs the
+right token (`GH_TOKEN=$(gh auth token --user ja-ortiz-uniandes) gh ...`).

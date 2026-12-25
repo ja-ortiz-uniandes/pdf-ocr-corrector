@@ -1,3 +1,5 @@
+.runtime/
+.update/
 .venv/
 venv/
 work/

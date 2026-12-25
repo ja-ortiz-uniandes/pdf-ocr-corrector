@@ -10,30 +10,33 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import os
 import shutil
 import socket
 import subprocess
 import sys
 import threading
-import urllib.error
-import urllib.request
 import uuid
 import webbrowser
+from collections import Counter
 from pathlib import Path
 
-import fitz  # PyMuPDF
+import pymupdf as fitz
 import pytesseract
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 from PIL import Image, ImageFilter, ImageOps
 from werkzeug.exceptions import HTTPException
+
+from updater import UpdateError, Updater, finish_update
 
 # Frozen (PyInstaller) builds split two directories that are identical when run from
 # source: BASE_DIR is where the executable lives, used for anything that must persist
 # across runs (work/); RESOURCE_DIR is where bundled read-only assets were extracted
 # to (sys._MEIPASS - a fresh temp dir per run for --onefile builds), used for anything
 # shipped inside the bundle (static/, VERSION, the vendored Tesseract).
-if getattr(sys, "frozen", False):
+FROZEN = getattr(sys, "frozen", False)
+if FROZEN:
     BASE_DIR = Path(sys.executable).resolve().parent
     RESOURCE_DIR = Path(sys._MEIPASS)
 else:
@@ -42,10 +45,14 @@ else:
 
 WORK_DIR = BASE_DIR / "work"
 STATIC_DIR = RESOURCE_DIR / "static"
+RUNTIME_ENV = BASE_DIR / ".runtime" / "env"      # made by the start scripts
 BUNDLED_TESSERACT = RESOURCE_DIR / "tesseract" / "tesseract.exe"
 
 VERSION = (RESOURCE_DIR / "VERSION").read_text(encoding="utf-8").strip()
 GITHUB_REPO = "ja-ortiz-uniandes/pdf-ocr-corrector"
+UPDATER = Updater(BASE_DIR, VERSION, GITHUB_REPO, FROZEN)
+# Differs on every start, so the browser can tell when a restart has happened.
+BOOT_ID = uuid.uuid4().hex
 
 HOST = os.environ.get("PDFOCR_HOST", "127.0.0.1")
 DEFAULT_PORT = int(os.environ.get("PDFOCR_PORT", "8765"))
@@ -54,6 +61,7 @@ OPEN_BROWSER = os.environ.get("PDFOCR_NO_BROWSER", "") == ""
 # Font used for the invisible text layer. Base-14 Helvetica keeps the output
 # PDF small and needs no embedding; its encoding is cp1252 (see _sanitize).
 FONT_NAME = "helv"
+FONT_METRICS = fitz.Font(FONT_NAME)
 
 # Render mode 3 = "neither fill nor stroke" -> glyphs are invisible but still
 # selectable, searchable and copyable.
@@ -86,13 +94,24 @@ app.config["MAX_CONTENT_LENGTH"] = 300 * 1024 * 1024  # 300 MB upload cap
 # --------------------------------------------------------------------------- #
 
 def _find_tesseract() -> str | None:
-    """Locate the tesseract binary, honouring TESSERACT_CMD first."""
+    """
+    Locate the tesseract binary: TESSERACT_CMD if set, else the copy the start
+    scripts downloaded, else one installed on this computer.
+    """
     explicit = os.environ.get("TESSERACT_CMD")
     if explicit and Path(explicit).exists():
         return explicit
 
-    if BUNDLED_TESSERACT.exists():
+    if BUNDLED_TESSERACT.exists():      # the Windows portable build
         return str(BUNDLED_TESSERACT)
+
+    for relative in ("bin/tesseract", "Library/bin/tesseract.exe"):
+        bundled = RUNTIME_ENV / relative
+        if bundled.exists():
+            # It remembers where it was first installed, so spell out where its
+            # languages are in case the app's folder has been moved since.
+            os.environ["TESSDATA_PREFIX"] = str(RUNTIME_ENV / "share" / "tessdata")
+            return str(bundled)
 
     found = shutil.which("tesseract")
     if found:
@@ -134,53 +153,12 @@ def _tesseract_info() -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# Update check
-# --------------------------------------------------------------------------- #
-
-def _parse_version(v: str) -> tuple[int, ...]:
-    parts = []
-    for p in v.strip().lstrip("vV").split("."):
-        digits = "".join(ch for ch in p if ch.isdigit())
-        parts.append(int(digits) if digits else 0)
-    return tuple(parts)
-
-
-def _check_update() -> dict:
-    """Best-effort check against GitHub's latest release.
-
-    Never raises and never blocks longer than the timeout below: this call sits
-    on the startup path, and a network hiccup must degrade to "no update found"
-    exactly like a missing Tesseract degrades rather than crashing the server.
-    GitHub's unauthenticated API 404s on a private repo's releases, so this is a
-    no-op while the repo stays private - same failure path as any other outage.
-    """
-    result = {"available": False, "latest": None, "url": None}
-    try:
-        req = urllib.request.Request(
-            f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
-            headers={"Accept": "application/vnd.github+json",
-                     "User-Agent": "pdf-ocr-corrector"},
-        )
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            data = json.load(resp)
-        latest = str(data.get("tag_name") or "").strip()
-        if latest and _parse_version(latest) > _parse_version(VERSION):
-            result.update(available=True, latest=latest, url=data.get("html_url"))
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
-        pass
-    return result
-
-
-_UPDATE_INFO = {"available": False, "latest": None, "url": None}
-
-
-# --------------------------------------------------------------------------- #
 # Document storage helpers
 # --------------------------------------------------------------------------- #
 
 def _doc_dir(doc_id: str) -> Path:
     """Resolve a doc's working directory, rejecting anything path-ish."""
-    if not doc_id or len(doc_id) != 32 or any(c not in "0123456789abcdef" for c in doc_id):
+    if not isinstance(doc_id, str) or len(doc_id) != 32 or any(c not in "0123456789abcdef" for c in doc_id):
         abort(400, "invalid doc id")
     d = WORK_DIR / doc_id
     if not d.is_dir():
@@ -199,31 +177,71 @@ def _meta(doc_id: str) -> dict:
     return json.loads((_doc_dir(doc_id) / "meta.json").read_text(encoding="utf-8"))
 
 
+def _output_name(filename: str) -> str:
+    """Name of the corrected file, kept well under the 255-byte filename limit."""
+    stem = Path(filename).stem.encode("utf-8")[:180].decode("utf-8", "ignore")
+    return f"{stem or 'document'}_ocr-fixed.pdf"
+
+
+# --------------------------------------------------------------------------- #
+# Request parsing
+# --------------------------------------------------------------------------- #
+
+def _json_body() -> dict:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        abort(400, "expected a JSON object")
+    return data
+
+
+def _int_field(data: dict, name: str, default: int) -> int:
+    try:
+        return int(data.get(name, default))
+    except (TypeError, ValueError, OverflowError):
+        abort(400, f"{name} must be a whole number")
+
+
 # --------------------------------------------------------------------------- #
 # Geometry
 # --------------------------------------------------------------------------- #
 
 def _rect_from_norm(page: fitz.Page, norm: dict) -> fitz.Rect:
     """Convert a normalised (0..1) rect from the browser into page points."""
+    rect = _clamped_rect(page, norm)
+    if _too_small(rect):
+        abort(400, "selection too small")
+    return rect
+
+
+def _too_small(rect: fitz.Rect) -> bool:
+    return rect.width < 1 or rect.height < 1
+
+
+def _clamped_rect(page: fitz.Page, norm: dict) -> fitz.Rect:
+    """Like `_rect_from_norm`, but leaves judging the size to the caller."""
     pr = page.rect  # already accounts for /Rotate
     try:
         x0 = float(norm["x0"]); y0 = float(norm["y0"])
         x1 = float(norm["x1"]); y1 = float(norm["y1"])
     except (KeyError, TypeError, ValueError):
         abort(400, "bad rect")
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+        abort(400, "bad rect")
 
     x0, x1 = sorted((max(0.0, min(1.0, x0)), max(0.0, min(1.0, x1))))
     y0, y1 = sorted((max(0.0, min(1.0, y0)), max(0.0, min(1.0, y1))))
 
-    rect = fitz.Rect(
+    return fitz.Rect(
         pr.x0 + x0 * pr.width,
         pr.y0 + y0 * pr.height,
         pr.x0 + x1 * pr.width,
         pr.y0 + y1 * pr.height,
     )
-    if rect.width < 1 or rect.height < 1:
-        abort(400, "selection too small")
-    return rect
+
+
+def _area(rect: fitz.Rect) -> float:
+    """Rect.get_area() is missing from PyMuPDF 1.26.5, so do not rely on it."""
+    return 0.0 if rect.is_empty else rect.width * rect.height
 
 
 def _text_rect(page: fitz.Page, view_rect: fitz.Rect) -> fitz.Rect:
@@ -269,13 +287,16 @@ def _hidden_kind(span: dict) -> str | None:
     Three shapes are decidable from the span alone:
       * render mode 3 - the standard invisible OCR layer (`type` 3 here)
       * zero opacity  - same intent, different mechanism
-      * white fill    - what older OCR tools used before mode 3 caught on
+      * white fill    - what older OCR tools used before mode 3 caught on. White
+                        text on a dark background looks the same from here, so
+                        this one is only a suspicion until `_confirm_buried()`
+                        has checked it; use `_proven_kind()` to act on it
 
     A fourth shape is *not* decidable here: ordinary black text painted before the
     scan image, which the picture then covers completely. Draw order cannot be read
     reliably off `get_texttrace()["seqno"]` versus `get_image_info()["number"]` -
     they are different sequences - so burial is settled by experiment instead, in
-    `_burial_confirmed()`.
+    `_confirm_buried()`.
 
     Clip-only text (render mode 7) paints nothing either, but `get_texttrace()`
     does not report it at all - see `_clearable_rects`, which falls back to the
@@ -292,8 +313,61 @@ def _hidden_kind(span: dict) -> str | None:
 
 
 def _is_hidden(span: dict) -> bool:
-    """Whether a span is provably an OCR layer rather than visible content."""
+    """Whether a span, judged on its own, looks like an OCR layer."""
     return _hidden_kind(span) is not None
+
+
+def _proven_kind(span: dict, confirmed: set[int] = frozenset()) -> str | None:
+    """
+    Why a span is hidden, or None if it is, or might be, visible.
+
+    `confirmed` comes from `_confirm_buried()`. White text and text behind an image
+    count as hidden only when they are in it.
+    """
+    kind = _hidden_kind(span)
+    if kind in (None, "white"):
+        if span.get("seqno") not in confirmed:
+            return None
+        return kind or "behind image"
+    return kind
+
+
+def _core_rects(span: dict) -> list[fitz.Rect]:
+    """
+    Thin strips along the middle of a span, touching every glyph in it.
+
+    Redaction deletes every glyph a rectangle meets, and glyph boxes of closely
+    set lines overlap. Clearing a line by its full box would therefore take the
+    lines above and below with it; a strip along its middle does not. Slanted
+    text gets several short strips, because one straight strip would miss its ends.
+    """
+    dx, dy = span.get("dir") or (1, 0)
+    horizontal = abs(dx) >= abs(dy)
+    strips: list[fitz.Rect] = []
+    run = None
+    middle = half = 0.0
+
+    def flush():
+        if run is None:
+            return
+        if horizontal:
+            strips.append(fitz.Rect(run.x0, middle - half, run.x1, middle + half))
+        else:
+            strips.append(fitz.Rect(middle - half, run.y0, middle + half, run.y1))
+
+    for ch in span["chars"]:
+        box = fitz.Rect(ch[3])
+        if box.is_empty:
+            continue
+        centre = (box.y0 + box.y1) / 2 if horizontal else (box.x0 + box.x1) / 2
+        thickness = box.height if horizontal else box.width
+        if run is not None and abs(centre - middle) <= thickness * 0.05:
+            run |= box
+        else:
+            flush()
+            run, middle, half = box, centre, thickness * 0.05
+    flush()
+    return strips or [fitz.Rect(span["bbox"])]
 
 
 def _buried_candidates(page: fitz.Page) -> list[dict]:
@@ -301,7 +375,7 @@ def _buried_candidates(page: fitz.Page) -> list[dict]:
     Spans that look like content but sit entirely inside a raster image.
 
     Either the image covers them - a buried OCR layer - or they were painted on
-    top of it and are perfectly visible. `_burial_confirmed()` decides which.
+    top of it and are perfectly visible. `_confirm_buried()` decides which.
     """
     images = _image_rects(page)
     if not images:
@@ -311,42 +385,39 @@ def _buried_candidates(page: fitz.Page) -> list[dict]:
         if _is_hidden(span):
             continue
         box = fitz.Rect(span["bbox"])
-        if box.is_empty or box.get_area() <= 0:
+        if _area(box) <= 0:
             continue
-        if any((box & img).get_area() / box.get_area() >= 0.9 for img in images):
+        if any(_area(box & img) / _area(box) >= 0.9 for img in images):
             out.append(span)
     return out
 
 
-def _burial_confirmed(source: Path, page_no: int, rects: list[fitz.Rect]) -> bool:
+def _clearing_is_invisible(source: Path, page_no: int, rects: list[fitz.Rect],
+                           clip: fitz.Rect | None = None) -> bool:
     """
     Decide by experiment whether clearing `rects` is invisible to the reader.
 
-    Clears them on a throwaway copy of the file and compares renders of just that
-    area. True means the text really was buried under an image and can be removed
-    safely; False means it is drawn on top and must be left alone.
+    Clears them on a throwaway copy of the file and compares renders, of the whole
+    page or just of `clip` (unrotated space). Any failure counts as "no", so text
+    is only ever deleted once this has actually been shown to be harmless.
     """
     if not rects:
         return False
-    clip = fitz.Rect(rects[0])
-    for rect in rects[1:]:
-        clip |= rect
-    clip += (-2, -2, 2, 2)
     probe = fitz.open(source)
     try:
-        page = probe[page_no]
+        page, _ = _detach_annots(probe, probe[page_no])
+        if clip is not None:
+            # get_pixmap() clips in view space, which differs on rotated pages. An
+            # unconverted clip renders blank before and after, so all text there
+            # would look hidden.
+            clip = (clip * page.rotation_matrix).normalize()
         zoom = VERIFY_DPI / 72.0
         matrix = fitz.Matrix(zoom, zoom)
-        # `rects` are span bboxes, i.e. unrotated, but get_pixmap(clip=) reads
-        # view space. On a rotated page an unrotated clip points at the wrong
-        # area, the probe renders blank on both sides, and every span looks
-        # "buried" - which then makes the appearance guard throw the whole
-        # page's deletions away.
-        view_clip = (clip * page.rotation_matrix).normalize()
-        before = page.get_pixmap(matrix=matrix, clip=view_clip).tobytes("png")
+        before = page.get_pixmap(matrix=matrix, clip=clip).tobytes("png")
         _clear_invisible_text(page, rects)
-        return page.get_pixmap(matrix=matrix, clip=view_clip).tobytes("png") == before
+        return page.get_pixmap(matrix=matrix, clip=clip).tobytes("png") == before
     except Exception:      # pragma: no cover - never let a probe break a save
+        app.logger.exception("deletion probe failed on page %s", page_no + 1)
         return False
     finally:
         probe.close()
@@ -376,31 +447,86 @@ def _confirm_buried_cached(doc_id: str, page: fitz.Page, source: Path,
 
 def _confirm_buried(page: fitz.Page, source: Path, page_no: int) -> set[int]:
     """
-    Sequence numbers of spans proven to be buried under an image on this page.
+    Sequence numbers of spans proven to be unseen by rendering the page without them.
 
-    Tries the whole set at once, which is the common case for a scan, and only
-    falls back to probing spans one by one when the group test fails - that means
-    the page mixes buried text with text drawn on top of the same image.
+    Covers the two shapes a span cannot settle by itself: text that may be buried
+    under an image, and white text that may sit on a dark background. Each group is
+    tried at once, which is the common case for a scan, and is only probed span by
+    span when that fails, meaning the page mixes hidden and visible text of that kind.
     """
-    candidates = _buried_candidates(page)
-    if not candidates:
-        return set()
-
-    def seqno_of(span):
-        return span.get("seqno")
-
-    rects = [fitz.Rect(s["bbox"]) for s in candidates]
-    if _burial_confirmed(source, page_no, rects):
-        return {seqno_of(s) for s in candidates if seqno_of(s) is not None}
-
-    buried: set[int] = set()
-    for span in candidates[:MAX_BURIAL_PROBES]:
-        seq = seqno_of(span)
-        if seq is None:
+    white = [s for s in page.get_texttrace() if _hidden_kind(s) == "white"]
+    confirmed: set[int] = set()
+    for group in (_buried_candidates(page), white):
+        group = [s for s in group if s.get("seqno") is not None]
+        if _spans_unseen(source, page_no, group):
+            confirmed.update(s["seqno"] for s in group)
             continue
-        if _burial_confirmed(source, page_no, [fitz.Rect(span["bbox"])]):
-            buried.add(seq)
-    return buried
+        if len(group) < 2:
+            continue
+        for span in group[:MAX_BURIAL_PROBES]:
+            if _spans_unseen(source, page_no, [span]):
+                confirmed.add(span["seqno"])
+    return confirmed
+
+
+def _spans_unseen(source: Path, page_no: int, spans: list[dict]) -> bool:
+    if not spans:
+        return False
+    clip = fitz.Rect(spans[0]["bbox"])
+    for span in spans[1:]:
+        clip |= fitz.Rect(span["bbox"])
+    rects = [r for s in spans for r in _core_rects(s)]
+    return _clearing_is_invisible(source, page_no, rects, clip + (-2, -2, 2, 2))
+
+
+def _off_layer_boxes(page: fitz.Page, source: Path, page_no: int) -> list[fitz.Rect]:
+    """
+    Glyph boxes of text in PDF layers that are currently switched off.
+
+    Such text is content (another language, say) that the reader can switch back
+    on, but it is absent from both the render and get_texttrace(), so nothing else
+    would notice it being deleted. Found by comparing with a copy that has every
+    layer on. If that copy cannot be made, the whole page is treated as occupied.
+    """
+    if not page.parent.get_ocgs():
+        return []
+
+    def glyphs(p):
+        for span in p.get_texttrace():
+            for ch in span["chars"]:
+                yield (ch[0], *(round(v, 1) for v in ch[3])), fitz.Rect(ch[3])
+
+    try:
+        with fitz.open(source) as copy:
+            _switch_layers_on(copy)
+            data = copy.tobytes()
+        shown = Counter(key for key, _ in glyphs(page))
+        boxes = []
+        with fitz.open("pdf", data) as everything:
+            for key, box in glyphs(everything[page_no]):
+                if shown[key] > 0:
+                    shown[key] -= 1
+                elif not box.is_empty:
+                    boxes.append(box)
+        return boxes
+    except Exception:      # pragma: no cover - malformed layer settings
+        app.logger.exception("could not inspect layers on page %s", page_no + 1)
+        return [fitz.Rect(-1e6, -1e6, 1e6, 1e6)]
+
+
+def _switch_layers_on(doc: fitz.Document) -> None:
+    xref, prefix = doc.pdf_catalog(), ""
+    for name in ("OCProperties", "D"):
+        kind, value = doc.xref_get_key(xref, prefix + name)
+        if kind == "xref":
+            xref, prefix = int(value.split()[0]), ""
+        elif kind == "dict":
+            prefix += name + "/"
+        else:
+            raise ValueError(f"no usable {name} in the PDF catalog")
+    doc.xref_set_key(xref, prefix + "BaseState", "/ON")
+    doc.xref_set_key(xref, prefix + "OFF", "[]")
+    doc.xref_set_key(xref, prefix + "AS", "null")
 
 
 def _region_text(page: fitz.Page, text_rect: fitz.Rect,
@@ -425,8 +551,7 @@ def _region_text(page: fitz.Page, text_rect: fitz.Rect,
         )
         if not chars.strip():
             continue
-        hidden = _is_hidden(span) or span.get("seqno") in buried
-        (invisible if hidden else visible).append(chars.strip())
+        (invisible if _proven_kind(span, buried) else visible).append(chars.strip())
     return " ".join(visible).strip(), " ".join(invisible).strip()
 
 
@@ -434,7 +559,7 @@ def _visible_boxes(page: fitz.Page, buried: set[int] = frozenset()) -> list[fitz
     """Bounding boxes of every glyph that actually paints ink on this page."""
     boxes: list[fitz.Rect] = []
     for span in page.get_texttrace():
-        if _is_hidden(span) or span.get("seqno") in buried:
+        if _proven_kind(span, buried):
             continue
         for ch in span["chars"]:
             box = fitz.Rect(ch[3])
@@ -443,71 +568,66 @@ def _visible_boxes(page: fitz.Page, buried: set[int] = frozenset()) -> list[fitz
     return boxes
 
 
-def _blanket_bands(sel: fitz.Rect, keep_out: list[fitz.Rect]) -> list[fitz.Rect]:
+def _targeted_spans(page: fitz.Page, text_rect: fitz.Rect, visible: list[fitz.Rect],
+                    buried: set[int] = frozenset(),
+                    ) -> tuple[list[dict], list[dict], list[dict]]:
     """
-    Split `sel` into horizontal bands that avoid every rect in `keep_out`.
+    Sort the hidden lines a selection touches into `(doomed, kept, protected)`.
 
-    The blanket rectangle is the only way to reach text `get_texttrace()` cannot
-    see (clip-only render mode 7), so it cannot simply be dropped when a nearby
-    hidden line must be spared. Bands keep the reach while carving out the rows
-    those spared lines occupy, which is enough for the line-shaped layers OCR
-    tools produce.
+    * doomed    - at least `COVERAGE_TO_DELETE` inside the selection: goes whole.
+    * kept      - below that threshold: left alone.
+    * protected - targeted, but it overlaps visible ink, so it has to stay.
     """
-    bands = [(sel.y0, sel.y1)]
-    for rect in keep_out:
-        # Redaction is boundary-inclusive and matches the glyph's em box, not the
-        # tight bbox get_texttrace() reports, so a band ending exactly at a
-        # line's top edge still deletes it. Measured: sparing a 12pt line needs
-        # ~2pt of clearance and a 48pt line needs ~12pt, hence a proportional
-        # pad rather than a constant.
-        pad = max(2.0, rect.height * 0.25)
-        lo, hi = max(sel.y0, rect.y0 - pad), min(sel.y1, rect.y1 + pad)
-        if hi <= lo:
-            continue
-        split: list[tuple[float, float]] = []
-        for a, b in bands:
-            if hi <= a or lo >= b:
-                split.append((a, b))
-                continue
-            if a < lo:
-                split.append((a, lo))
-            if hi < b:
-                split.append((hi, b))
-        bands = split
-    return [fitz.Rect(sel.x0, a, sel.x1, b) for a, b in bands if b - a > 0.5]
-
-
-def _chars_in_rects(page: fitz.Page, rects: list[fitz.Rect]) -> int:
-    """Count non-space glyphs meeting `rects`, each glyph once however many overlap."""
-    if not rects:
-        return 0
-    total = 0
+    doomed: list[dict] = []
+    kept: list[dict] = []
+    protected: list[dict] = []
     for span in page.get_texttrace():
-        for ch in span["chars"]:
-            if chr(ch[0]).isspace():
-                continue
-            box = fitz.Rect(ch[3])
-            if any(box.intersects(r) for r in rects):
-                total += 1
-    return total
-
-
-def _hidden_text_in(page: fitz.Page, rects: list[fitz.Rect],
-                    buried: set[int] = frozenset()) -> str:
-    """Hidden text meeting `rects`, i.e. exactly what a save would delete."""
-    if not rects:
-        return ""
-    out: list[str] = []
-    for span in page.get_texttrace():
-        if not (_is_hidden(span) or span.get("seqno") in buried):
+        if not _proven_kind(span, buried):
             continue
-        chars = "".join(
-            chr(ch[0]) for ch in span["chars"]
-            if any(fitz.Rect(ch[3]).intersects(r) for r in rects)
-        )
-        if chars.strip():
-            out.append(chars.strip())
-    return " ".join(out).strip()
+        bbox = fitz.Rect(span["bbox"])
+        overlap = _area(bbox & text_rect)
+        if overlap <= 0:
+            continue
+        if overlap / _area(bbox) < COVERAGE_TO_DELETE:
+            kept.append(span)
+        elif any(bbox.intersects(v) for v in visible):
+            protected.append(span)
+        else:
+            doomed.append(span)
+    return doomed, kept, protected
+
+
+def _span_text(span: dict) -> str:
+    return "".join(chr(ch[0]) for ch in span["chars"]).strip()
+
+
+def _sticks_out(span: dict, text_rect: fitz.Rect) -> bool:
+    """Whether a line has characters outside the selection."""
+    for ch in span["chars"]:
+        box = fitz.Rect(ch[3])
+        if chr(ch[0]).strip() and not box.is_empty:
+            middle = fitz.Point((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
+            if middle not in text_rect:
+                return True
+    return False
+
+
+def _subtract(rect: fitz.Rect, holes: list[fitz.Rect]) -> list[fitz.Rect]:
+    """`rect` with `holes` cut out of it, as a list of plain rectangles."""
+    pieces = [fitz.Rect(rect)]
+    for hole in holes:
+        remaining = []
+        for p in pieces:
+            cut = p & hole
+            if cut.is_empty:
+                remaining.append(p)
+                continue
+            remaining += [
+                fitz.Rect(p.x0, p.y0, p.x1, cut.y0), fitz.Rect(p.x0, cut.y1, p.x1, p.y1),
+                fitz.Rect(p.x0, cut.y0, cut.x0, cut.y1), fitz.Rect(cut.x1, cut.y0, p.x1, cut.y1),
+            ]
+        pieces = [p for p in remaining if p.width > 0.5 and p.height > 0.5]
+    return pieces
 
 
 def _clearable_rects(page: fitz.Page, text_rect: fitz.Rect,
@@ -519,84 +639,48 @@ def _clearable_rects(page: fitz.Page, text_rect: fitz.Rect,
     Redaction has no render-mode filter - it deletes every glyph meeting the
     rectangle - so which rectangles get handed over is the whole safety mechanism.
 
-    Two cases:
+    Hidden lines at least `COVERAGE_TO_DELETE` inside the selection are cleared
+    whole, including the part sticking out, so no fragments are left behind. Lines
+    below that, and lines overlapping visible ink, stay.
 
-    * **No visible text in the selection** (the normal scan case). The selection
-      rectangle itself is cleared, which also catches hidden text that
-      `get_texttrace()` cannot see, such as clip-only render mode 7. Any hidden
-      line that is at least `COVERAGE_TO_DELETE` inside the selection is cleared
-      whole, including the part sticking out, so no fragments are left behind.
-
-      A line *below* that threshold has to be spared, and sparing it means
-      keeping it out of the blanket rectangle too: `apply_redactions()` drops
-      every glyph its rectangles touch, so a blanket rect covering the whole
-      selection would delete a barely clipped neighbour regardless of the
-      threshold check. `_blanket_bands()` carves those rows out.
-
-    * **Visible text present.** The blanket rectangle would take ink with it, so
-      only hidden lines qualify, each checked against the visible glyph boxes.
-      Lines that overlap ink are skipped and reported as protected.
-
-    `protected` is a set of span `seqno`s rather than a count, so a caller
-    handling several boxes on one page can union them instead of counting the
-    same spared line once per box.
+    If the selection holds no visible text (the normal scan case), the selection
+    itself is cleared too. That is the only way to reach hidden text that
+    `get_texttrace()` cannot see, such as clip-only render mode 7. The lines that
+    must stay are cut out of it first, or it would delete them regardless.
     """
-    hidden_spans = [s for s in page.get_texttrace()
-                    if _is_hidden(s) or s.get("seqno") in buried]
-    rects: list[fitz.Rect] = []
-    protected: set[int] = set()
-    keep_out: list[fitz.Rect] = []
-    ink_here = [v for v in visible if v.intersects(text_rect)]
-
-    for span in hidden_spans:
-        bbox = fitz.Rect(span["bbox"])
-        if bbox.is_empty:
-            continue
-        overlap = bbox & text_rect
-        if overlap.is_empty or bbox.get_area() <= 0:
-            continue
-        if overlap.get_area() / bbox.get_area() < COVERAGE_TO_DELETE:
-            keep_out.append(bbox)
-            continue
-        if any(bbox.intersects(v) for v in visible):
-            seq = span.get("seqno")
-            protected.add(seq if seq is not None else id(span))
-            keep_out.append(bbox)
-            continue
-        rects.append(bbox)
-
-    if not ink_here:
-        rects.extend(_blanket_bands(text_rect, keep_out))
-
-    return rects, protected
+    doomed, kept, protected = _targeted_spans(page, text_rect, visible, buried)
+    rects = [r for span in doomed for r in _core_rects(span)]
+    if not any(v.intersects(text_rect) for v in visible):
+        holes = []
+        for span in kept + protected:
+            # Redaction matches a glyph's full em box, which is taller than the box
+            # get_texttrace() reports by an amount that grows with the font size.
+            pad = max(2.0, span["size"] * 0.3)
+            holes.append(fitz.Rect(span["bbox"]) + (-pad, -pad, pad, pad))
+        rects += _subtract(text_rect, holes)
+    # Identities rather than a count, so that several boxes over the same line do
+    # not report it several times.
+    return rects, {s["seqno"] for s in protected}
 
 
-def _clear_is_invisible(source: Path, page_no: int, rects: list[fitz.Rect]) -> bool:
+def _detach_annots(doc: fitz.Document, page: fitz.Page) -> tuple[fitz.Page, str | None]:
     """
-    Would clearing `rects` change how the page looks? Decided on a copy.
+    Take the page's annotations off, returning the page and what to put back.
 
-    The appearance guard runs *before* the live document is touched, so a
-    deletion that would take visible ink with it is simply never applied. The
-    alternative, clearing first and undoing it afterwards, cannot be done
-    cleanly: `apply_redactions()` rewrites the page's resources as well as its
-    content stream, so putting the old stream back leaves it pointing at
-    XObjects that no longer exist ("cannot find XObject resource 'fzImg0'"),
-    and replacing the whole page (delete_page + insert_pdf) makes a new page
-    object, which resolves outline destinations to -1, renames form fields, and
-    invalidates the caller's own page handle mid-loop.
+    Applying redactions deletes every link it touches, and also applies any
+    redactions somebody else left pending in the file. With /Annots out of the way
+    it can do neither. Set the returned value as the page's /Annots to restore them.
     """
-    if not rects:
-        return True
-    probe = fitz.open(source)
-    try:
-        page = probe[page_no]
-        before = page.get_pixmap(dpi=VERIFY_DPI).tobytes("png")
-        _clear_invisible_text(page, rects)
-        return page.get_pixmap(dpi=VERIFY_DPI).tobytes("png") == before
-    except Exception:      # pragma: no cover - a probe must never break a save
-        return False
-    finally:
-        probe.close()
+    kind, value = doc.xref_get_key(page.xref, "Annots")
+    if kind == "null":
+        return page, None
+    doc.xref_set_key(page.xref, "Annots", "null")
+    return doc.reload_page(page), value
+
+
+def _text_size(page: fitz.Page) -> int:
+    """How many non-blank characters can be extracted from the page."""
+    return len("".join(page.get_text("text").split()))
 
 
 def _clear_invisible_text(page: fitz.Page, rects: list[fitz.Rect]) -> None:
@@ -714,20 +798,11 @@ def _insert_invisible_text(page: fitz.Page, view_rect: fitz.Rect, text: str) -> 
     """
     Lay `text` invisibly inside `view_rect`, one PDF text line per input line.
 
-    `view_rect` is in *view* space, the box the user actually drew on the render.
-    That is deliberate: layout has to happen in the space the user sees, because
-    a rotated page swaps the box's width and height in unrotated space. Feeding
-    the derotated rect in here instead turns a wide one-line box on a /Rotate 90
-    page into a tall narrow one, and the line is then fitted to the wrong
-    dimension - measured as a 1.4 x 20 pt sliver at fontsize 1 where 692 x 20 pt
-    was drawn.
-
-    Only the per-line anchor crosses into unrotated space, and `rotate=` carries
-    the page's rotation so glyph advance follows the text the user was reading
-    rather than the unrotated +x axis.
-
     Font size is chosen so each line fits both the line's vertical slot and the
-    box width, so selection highlights line up with what is on the page.
+    box width, so selection highlights line up with what is on the page. That is
+    worked out in view space, where lines run left to right as the reader sees
+    them; only the finished position is converted for insert_text(), which also
+    needs the page's rotation to make the text run the right way.
     """
     lines = [ln.strip() for ln in text.splitlines()]
     lines = [ln for ln in lines if ln]
@@ -735,26 +810,26 @@ def _insert_invisible_text(page: fitz.Page, view_rect: fitz.Rect, text: str) -> 
         return 0
 
     line_h = view_rect.height / len(lines)
-    written = 0
     for i, line in enumerate(lines):
-        width_at_1pt = fitz.get_text_length(line, fontname=FONT_NAME, fontsize=1)
+        width_at_1pt = FONT_METRICS.text_length(line, fontsize=1)
         size = line_h * 0.9
         if width_at_1pt > 0:
             size = min(size, view_rect.width / width_at_1pt)
         size = max(1.0, min(size, 200.0))
-        baseline = fitz.Point(view_rect.x0,
-                              view_rect.y0 + line_h * i + line_h * 0.8)
+        baseline = fitz.Point(view_rect.x0, view_rect.y0 + line_h * i + line_h * 0.8)
         page.insert_text(
             baseline * page.derotation_matrix,
-            line,
+            # insert_text() writes one byte per character and turns anything above
+            # 255 into a dot. The font reads those bytes as cp1252, so hand over
+            # the cp1252 byte values; otherwise the euro sign and friends are lost.
+            line.encode("cp1252").decode("latin-1"),
             fontname=FONT_NAME,
             fontsize=size,
             render_mode=INVISIBLE,
             color=(0, 0, 0),
             rotate=page.rotation,
         )
-        written += 1
-    return written
+    return len(lines)
 
 
 # --------------------------------------------------------------------------- #
@@ -776,17 +851,24 @@ def _no_cache(resp):
     return resp
 
 
-@app.errorhandler(HTTPException)
-def _json_error(exc: HTTPException):
-    """
-    Answer every abort() with JSON instead of Werkzeug's HTML error page.
-
-    The frontend's api() only parses a body whose content type is JSON and then
-    reads `description`, so without this every abort() reached the user as the
-    bare status line: a password-protected upload said "BAD REQUEST" rather than
-    saying the PDF is encrypted.
-    """
-    return jsonify({"error": exc.name, "description": exc.description}), exc.code
+@app.errorhandler(Exception)
+def _api_error(exc):
+    """Send API errors as JSON, so the browser can show the actual reason."""
+    is_http = isinstance(exc, HTTPException)
+    if not request.path.startswith("/api/"):
+        if is_http:
+            return exc
+        raise exc
+    if not is_http:
+        app.logger.exception("unexpected error on %s", request.path)
+        return jsonify({"error": "internal_error",
+                        "message": "something went wrong inside the app; "
+                                   "the console window has the details"}), 500
+    message = exc.description
+    if exc.code == 413:
+        limit = app.config["MAX_CONTENT_LENGTH"] // (1024 * 1024)
+        message = f"the file is larger than the {limit} MB limit"
+    return jsonify({"error": exc.name, "message": message}), exc.code
 
 
 @app.get("/")
@@ -802,8 +884,56 @@ def health():
         "pymupdf": fitz.__doc__.strip() if fitz.__doc__ else "",
         "work_dir": str(WORK_DIR),
         "version": VERSION,
-        "update": _UPDATE_INFO,
+        "boot": BOOT_ID,
     })
+
+
+@app.get("/api/update")
+def update_info():
+    return jsonify(UPDATER.check())
+
+
+@app.post("/api/update")
+def install_update():
+    """
+    Install the given version, answer, then restart.
+
+    Insisting on a JSON body is also what stops other websites from triggering this:
+    browsers do not let them send one here.
+    """
+    version = str(_json_body().get("version") or "")
+    try:
+        restart = UPDATER.install(version)
+    except UpdateError as exc:
+        return jsonify({"error": "update_failed", "message": str(exc)}), 502
+    # The page that asked is still open and must find the app where it was.
+    os.environ["PDFOCR_PORT"] = str(app.config["SERVING_PORT"])
+    os.environ["PDFOCR_NO_BROWSER"] = "1"
+    threading.Timer(0.5, restart).start()
+    return jsonify({"restarting": True})
+
+
+def _read_pages(path: Path) -> list[dict]:
+    """Describe each page of an uploaded file, rejecting what the app cannot edit."""
+    with fitz.open(path) as doc:
+        if doc.needs_pass:
+            abort(400, "password-protected PDFs are not supported")
+        if not doc.is_pdf:
+            abort(400, "this file is not really a PDF, despite its name")
+        if (doc.metadata or {}).get("encryption"):
+            # Opens without a password, but restricts copying or editing. Saving
+            # would silently strip those restrictions.
+            abort(400, "this PDF is encrypted (its owner restricted what can be done "
+                       "with it), which is not supported")
+        if not doc.page_count:
+            abort(400, "this PDF has no pages")
+        return [{
+            "index": i,
+            "width": round(p.rect.width, 2),
+            "height": round(p.rect.height, 2),
+            "rotation": p.rotation,
+            "has_text": bool(p.get_text("text").strip()),
+        } for i, p in enumerate(doc)]
 
 
 @app.post("/api/upload")
@@ -821,22 +951,14 @@ def upload():
     f.save(target)
 
     try:
-        doc = fitz.open(target)
-        if doc.needs_pass:
-            doc.close()
-            shutil.rmtree(ddir, ignore_errors=True)
-            abort(400, "password-protected PDFs are not supported")
-        pages = [{
-            "index": i,
-            "width": round(p.rect.width, 2),
-            "height": round(p.rect.height, 2),
-            "rotation": p.rotation,
-            "has_text": bool(p.get_text("text").strip()),
-        } for i, p in enumerate(doc)]
-        doc.close()
-    except Exception as exc:
+        pages = _read_pages(target)
+    except HTTPException:
         shutil.rmtree(ddir, ignore_errors=True)
-        abort(400, f"could not read PDF: {exc}")
+        raise
+    except Exception:
+        app.logger.exception("could not read the uploaded PDF")
+        shutil.rmtree(ddir, ignore_errors=True)
+        abort(400, "this file is damaged or is not really a PDF")
 
     meta = {"doc_id": doc_id, "filename": f.filename, "pages": pages}
     (ddir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
@@ -884,18 +1006,18 @@ def hidden_spans(doc_id: str, page_no: int):
         traced = 0
         for span in page.get_texttrace():
             traced += len(span["chars"])
-            kind = _hidden_kind(span)
-            if kind is None and span.get("seqno") in buried:
-                kind = "behind image"
+            kind = _proven_kind(span, buried)
             if kind is None:
                 continue
-            text = "".join(chr(ch[0]) for ch in span["chars"]).strip()
+            text = _span_text(span)
             if not text:
                 continue
             box = fitz.Rect(span["bbox"])
             if box.is_empty:
                 continue
             view = (box * page.rotation_matrix).normalize()
+            if not view.intersects(pr):
+                continue      # off the page: nothing to outline or to click
             spans.append({
                 "text": text,
                 # Identity, so the UI can tell two spans holding the same string
@@ -928,12 +1050,12 @@ def hidden_spans(doc_id: str, page_no: int):
 
 @app.post("/api/ocr")
 def ocr():
-    data = request.get_json(silent=True) or {}
+    data = _json_body()
     doc_id = data.get("doc_id", "")
-    page_no = int(data.get("page", 0))
+    page_no = _int_field(data, "page", 0)
     lang = str(data.get("lang") or "eng")[:64]
-    psm = int(data.get("psm", 6))
-    ocr_dpi = max(150, min(900, int(data.get("ocr_dpi", 400))))
+    psm = _int_field(data, "psm", 6)
+    ocr_dpi = max(150, min(900, _int_field(data, "ocr_dpi", 400)))
     binarize = bool(data.get("binarize"))
     invert = bool(data.get("invert"))
 
@@ -945,10 +1067,12 @@ def ocr():
     info = _tesseract_info()
     if not info["available"]:
         return jsonify({"error": "tesseract_missing",
-                        "message": "Tesseract is not installed or not on PATH. "
-                                   "See the README for install steps."}), 503
+                        "message": "Tesseract, the program that reads text, was not found. "
+                                   "Start the app with its start script, which "
+                                   "downloads it."}), 503
 
-    doc = fitz.open(_original_pdf(doc_id))
+    source = _original_pdf(doc_id)
+    doc = fitz.open(source)
     try:
         if not 0 <= page_no < doc.page_count:
             abort(404, "page out of range")
@@ -958,21 +1082,15 @@ def ocr():
         # get_pixmap() clips in view space - the same space the browser drew in.
         pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=rect, alpha=False)
         raw = Image.open(io.BytesIO(pix.tobytes("png")))
-        buried = _confirm_buried_cached(
-            doc_id, page, _original_pdf(doc_id), page_no)
         text_rect = _text_rect(page, rect)
-        visible_text, invisible_text = _region_text(page, text_rect, buried)
-        # What the UI offers to delete has to be what a save would actually
-        # delete. `_region_text` qualifies a span on a bare intersection, while
-        # the save applies COVERAGE_TO_DELETE and skips anything overlapping
-        # ink, so reporting the former promised deletions that never happened.
-        planned, _ = _clearable_rects(
-            page, text_rect, _visible_boxes(page, buried), buried)
-        clearable_text = _hidden_text_in(page, planned, buried)
-        kept_text = " ".join(
-            part for part in invisible_text.split()
-            if part not in clearable_text.split()
-        ).strip()
+        buried = _confirm_buried_cached(doc_id, page, source, page_no)
+        visible_text, _ = _region_text(page, text_rect, buried)
+        # Report whole lines, because whole lines are what a save deletes.
+        occupied = _visible_boxes(page, buried) + _off_layer_boxes(page, source, page_no)
+        doomed, kept, _ = _targeted_spans(page, text_rect, occupied, buried)
+        invisible_text = " ".join(filter(None, map(_span_text, doomed)))
+        kept_text = " ".join(filter(None, map(_span_text, kept)))
+        sticks_out = any(_sticks_out(s, text_rect) for s in doomed)
     finally:
         doc.close()
 
@@ -993,8 +1111,9 @@ def ocr():
 
     return jsonify({
         "text": text,
-        "existing_invisible_text": clearable_text,
-        "existing_invisible_kept": kept_text,
+        "existing_invisible_text": invisible_text,
+        "existing_invisible_sticks_out": sticks_out,
+        "existing_kept_text": kept_text,
         "existing_visible_text": visible_text,
         "crop_size": [prepped.width, prepped.height],
         "preview": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode(),
@@ -1003,7 +1122,7 @@ def ocr():
 
 @app.post("/api/save")
 def save():
-    data = request.get_json(silent=True) or {}
+    data = _json_body()
     doc_id = data.get("doc_id", "")
     boxes = data.get("boxes") or []
     if not isinstance(boxes, list) or not boxes:
@@ -1011,10 +1130,9 @@ def save():
 
     ddir = _doc_dir(doc_id)
     meta = _meta(doc_id)
-    stem = Path(meta["filename"]).stem or "document"
     out_dir = ddir / "output"
     out_dir.mkdir(exist_ok=True)
-    out_path = out_dir / f"{stem}_ocr-fixed.pdf"
+    out_path = out_dir / _output_name(meta["filename"])
 
     default_replace = bool(data.get("replace_existing", True))
 
@@ -1022,17 +1140,21 @@ def save():
     doc = fitz.open(source)
     applied = 0
     cleared_only = 0
+    too_small = 0
     lines_written = 0
     chars_removed = 0
     lines_protected = 0
     appearance_guard = 0
     dropped_chars: set[str] = set()
+    detached: dict[int, str] = {}      # page xref -> /Annots to put back
     try:
         # Group by page so each page's redactions can be applied in one pass
         # before any new text is written: apply_redactions() would otherwise
         # strip the very text just inserted.
         by_page: dict[int, list[tuple[fitz.Rect, fitz.Rect, str, bool]]] = {}
         for box in boxes:
+            if not isinstance(box, dict) or not isinstance(box.get("text") or "", str):
+                abort(400, "bad box")
             text = (box.get("text") or "").strip()
             # A box with no text is only meaningful when it was explicitly marked
             # for deletion - clicking a hidden text object and choosing to drop it.
@@ -1040,58 +1162,55 @@ def save():
             delete_only = bool(box.get("delete_only"))
             if not text and not delete_only:
                 continue
-            page_no = int(box.get("page", 0))
+            page_no = _int_field(box, "page", 0)
             if not 0 <= page_no < doc.page_count:
                 continue
-            page = doc[page_no]
-            # The browser draws on the rendered (view) image. Deletion and text
-            # lookups need unrotated coordinates; insertion needs the view rect
-            # itself, so both are carried.
-            view_rect = _rect_from_norm(page, box.get("rect") or {})
-            rect = _text_rect(page, view_rect)
+            view_rect = _clamped_rect(doc[page_no], box.get("rect") or {})
+            if _too_small(view_rect):
+                too_small += 1      # report it, but do not lose the other boxes
+                continue
             replace = True if delete_only else bool(box.get("replace", default_replace))
-            by_page.setdefault(page_no, []).append((rect, view_rect, text, replace))
+            by_page.setdefault(page_no, []).append((view_rect, text, replace))
 
         if not by_page:
-            abort(400, "every box was empty")
+            abort(400, "every box was too small" if too_small else "every box was empty")
 
         for page_no, items in sorted(by_page.items()):
             page = doc[page_no]
 
-            # Only hidden text is ever deleted, and the result is checked against
-            # the page's own render before it is accepted. Text buried under an
-            # image counts as hidden once proven so by experiment.
-            buried = _confirm_buried_cached(doc_id, page, source, page_no) if any(
-                replace for _, _, _, replace in items) else frozenset()
-            visible = _visible_boxes(page, buried)
             to_clear: list[fitz.Rect] = []
-            protected_spans: set[int] = set()
-            for rect, _, _, replace in items:
-                if not replace:
-                    continue
-                rects, protected = _clearable_rects(page, rect, visible, buried)
-                to_clear.extend(rects)
-                # Union rather than sum: overlapping boxes on one page keep
-                # meeting the same spared line, and counting it once per box
-                # made the banner claim three kept lines on a page with one.
-                protected_spans |= protected
-            lines_protected += len(protected_spans)
+            protected_lines: set[int] = set()
+            if any(replace for _, _, replace in items):
+                # Only hidden text is ever deleted. White text and text under an
+                # image count as hidden once proven so by experiment.
+                buried = _confirm_buried_cached(doc_id, page, source, page_no)
+                occupied = (_visible_boxes(page, buried)
+                            + _off_layer_boxes(page, source, page_no))
+                for view_rect, _, replace in items:
+                    if not replace:
+                        continue
+                    # The browser draws on the rendered (view) image; finding and
+                    # deleting text needs unrotated coordinates instead.
+                    rects, protected = _clearable_rects(
+                        page, _text_rect(page, view_rect), occupied, buried)
+                    to_clear.extend(rects)
+                    protected_lines |= protected
+                lines_protected += len(protected_lines)
 
-            if to_clear:
-                if _clear_is_invisible(source, page_no, to_clear):
-                    # Counted over the rects actually handed to apply_redactions,
-                    # so a span cleared whole is counted whole, and two
-                    # overlapping boxes do not count the same glyph twice.
-                    before_text = _chars_in_rects(page, to_clear)
-                    _clear_invisible_text(page, to_clear)
-                    chars_removed += max(
-                        0, before_text - _chars_in_rects(page, to_clear))
-                else:
-                    # Something visible would have gone with it, so the deletion
-                    # is refused outright and the correction is still added.
-                    appearance_guard += 1
+            # The deletion is rehearsed on a throwaway copy first. If anything
+            # visible would go with it, it is refused outright rather than handing
+            # back a PDF that lost words. The correction is still added.
+            if to_clear and not _clearing_is_invisible(source, page_no, to_clear):
+                appearance_guard += 1
+            elif to_clear:
+                page, annots = _detach_annots(doc, page)
+                if annots is not None:
+                    detached[page.xref] = annots
+                before = _text_size(page)
+                _clear_invisible_text(page, to_clear)
+                chars_removed += max(0, before - _text_size(page))
 
-            for _, view_rect, text, _ in items:
+            for view_rect, text, _ in items:
                 if not text:
                     cleared_only += 1      # a delete-only box: nothing to write
                     continue
@@ -1100,6 +1219,8 @@ def save():
                 lines_written += _insert_invisible_text(page, view_rect, clean)
                 applied += 1
 
+        for xref, annots in detached.items():
+            doc.xref_set_key(xref, "Annots", annots)
         doc.save(str(out_path), garbage=3, deflate=True)
     finally:
         doc.close()
@@ -1112,6 +1233,7 @@ def save():
     return jsonify({
         "boxes_applied": applied,
         "boxes_deleted_only": cleared_only,
+        "boxes_too_small": too_small,
         "lines_written": lines_written,
         "chars_removed": chars_removed,
         "lines_protected": lines_protected,
@@ -1127,8 +1249,7 @@ def save():
 def download(doc_id: str):
     ddir = _doc_dir(doc_id)
     meta = _meta(doc_id)
-    stem = Path(meta["filename"]).stem or "document"
-    out_path = ddir / "output" / f"{stem}_ocr-fixed.pdf"
+    out_path = ddir / "output" / _output_name(meta["filename"])
     if not out_path.exists():
         abort(404, "nothing saved yet")
     return send_file(out_path, mimetype="application/pdf",
@@ -1149,6 +1270,13 @@ def delete_doc(doc_id: str):
 def _pick_port(host: str, preferred: int) -> int:
     for port in range(preferred, preferred + 20):
         with socket.socket() as s:
+            if os.name == "posix":
+                # Just after a restart the port still looks taken for a while, unless
+                # this is set. It could then be shared by mistake, so ask first.
+                with socket.socket() as probe:
+                    if probe.connect_ex((host, port)) == 0:
+                        continue
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 s.bind((host, port))
                 return port
@@ -1157,14 +1285,25 @@ def _pick_port(host: str, preferred: int) -> int:
     raise SystemExit(f"No free port in range {preferred}-{preferred + 19}")
 
 
+def _announce_update() -> None:
+    info = UPDATER.check()
+    if info["available"]:
+        print(f"  Version {info['latest']} is available (you have {VERSION}): {info['url']}")
+
+
 def main() -> None:
-    global _UPDATE_INFO
+    if sys.argv[1:2] == ["--finish-update"]:
+        finish_update(Path(sys.argv[2]))
+        return
+    if sys.argv[1:2] == ["--version"]:
+        print(VERSION)
+        return
     WORK_DIR.mkdir(exist_ok=True)
-    port = _pick_port(HOST, DEFAULT_PORT)
+    UPDATER.clean_up()      # left over from the update that started this version
+    port = app.config["SERVING_PORT"] = _pick_port(HOST, DEFAULT_PORT)
     url = f"http://{HOST}:{port}"
 
     info = _tesseract_info()
-    _UPDATE_INFO = _check_update()
     print("=" * 66)
     print(f"  PDF OCR Corrector  v{VERSION}  -  everything stays on this machine")
     print("=" * 66)
@@ -1172,15 +1311,14 @@ def main() -> None:
         print(f"  Tesseract {info['version']}  ({info['cmd']})")
         print(f"  Languages: {', '.join(info['langs']) or 'none found'}")
     else:
-        print("  WARNING: Tesseract not found. Region OCR will not work until")
-        print("           you install it (see README) or set TESSERACT_CMD.")
-    if _UPDATE_INFO["available"]:
-        print(f"  Update available: {_UPDATE_INFO['latest']} (you have v{VERSION})")
-        print(f"  {_UPDATE_INFO['url']}")
+        print("  WARNING: Tesseract not found, so boxes cannot be read. Start the app")
+        print("           with start.bat, start.command or start.sh to download it.")
     print(f"  Serving  {url}")
     print("  Press Ctrl+C to stop.")
     print("=" * 66)
 
+    # In the background, so a slow or missing connection never delays the start.
+    threading.Thread(target=_announce_update, daemon=True).start()
     if OPEN_BROWSER:
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
 

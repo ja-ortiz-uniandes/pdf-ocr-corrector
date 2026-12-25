@@ -3,8 +3,8 @@ Tests for the pieces that are easy to get quietly wrong: where the invisible
 text lands, that it really is invisible, that the page still renders
 identically, and that the original file is untouched.
 
-Run:  .venv\\Scripts\\python -m unittest test_app        (Windows)
-      .venv/bin/python -m unittest test_app             (macOS / Linux)
+Run:  .runtime\\env\\python -m unittest test_app        (Windows)
+      .runtime/env/bin/python -m unittest test_app             (macOS / Linux)
 
 The OCR tests skip themselves if Tesseract is not installed.
 """
@@ -18,7 +18,7 @@ import unittest
 import warnings
 from pathlib import Path
 
-import fitz
+import pymupdf as fitz
 from PIL import Image
 
 import app as A
@@ -521,44 +521,122 @@ class TestReplaceExistingText(Base):
         finally:
             doc.close()
 
-    def test_barely_touched_hidden_line_is_left_alone(self):
-        """Below the coverage threshold, a neighbouring line must not be dragged in."""
-        doc = fitz.open(SAMPLE)
-        try:
-            page = doc[self.BAD_PAGE]
-            spans = [s for s in page.get_texttrace()
-                     if A._is_hidden(s) and "QF-348O" in "".join(chr(c[0]) for c in s["chars"])]
-            self.assertEqual(len(spans), 1)
-            bbox = fitz.Rect(spans[0]["bbox"])
-            # Clip a 5% sliver off the left edge - under COVERAGE_TO_DELETE.
-            sliver = fitz.Rect(bbox.x0 - 2, bbox.y0, bbox.x0 + bbox.width * 0.05, bbox.y1)
-            rects, _ = A._clearable_rects(page, sliver, A._visible_boxes(page))
-            for rect in rects:
-                self.assertFalse(
-                    rect.contains(bbox),
-                    "a 5% overlap should not schedule the whole line for deletion")
-        finally:
-            doc.close()
+    def _two_hidden_lines(self) -> bytes:
+        doc = fitz.open()
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((50, 100), "NEIGHBOUR LINE", fontsize=20, render_mode=3)
+        page.insert_text((50, 150), "TARGET LINE", fontsize=20, render_mode=3)
+        data = doc.tobytes()
+        doc.close()
+        return data
 
-    def test_coverage_threshold_boundary(self):
-        """Just over the threshold deletes the line; just under leaves it."""
-        doc = fitz.open(SAMPLE)
-        try:
-            page = doc[self.BAD_PAGE]
-            visible = A._visible_boxes(page)
-            span = next(s for s in page.get_texttrace()
-                        if A._is_hidden(s) and "QF-348O" in "".join(chr(c[0]) for c in s["chars"]))
-            bbox = fitz.Rect(span["bbox"])
+    def _saved_text(self, out: dict, page_no: int = 0) -> str:
+        with fitz.open(out["output_path"]) as doc:
+            return doc[page_no].get_text("text")
 
-            def schedules_whole_line(fraction):
-                sel = fitz.Rect(bbox.x0, bbox.y0, bbox.x0 + bbox.width * fraction, bbox.y1)
-                rects, _ = A._clearable_rects(page, sel, visible)
-                return any(r.contains(bbox) for r in rects)
+    def test_coverage_threshold_decides_what_a_save_deletes(self):
+        """
+        Checked on the saved file, not on the plan: the selection rectangle is
+        cleared as well as the chosen lines, and used to take lines below the
+        threshold with it.
+        """
+        data = self._two_hidden_lines()
+        with fitz.open("pdf", data) as doc:
+            line = fitz.Rect(doc[0].get_texttrace()[0]["bbox"])
+        for covered, survives in ((0.03, True), (0.06, True), (0.19, True),
+                                  (0.25, False), (0.60, False)):
+            with self.subTest(covered=covered):
+                doc_id = self.upload(data, "threshold.pdf")
+                out = self.save(doc_id, [{
+                    "page": 0, "text": "NEW",
+                    "rect": {"x0": 0.05, "y0": (line.y1 - line.height * covered) / 800,
+                             "x1": 0.95, "y1": 160 / 800},
+                }])
+                text = self._saved_text(out)
+                self.assertEqual("NEIGHBOUR LINE" in text, survives, repr(text))
+                self.assertNotIn("TARGET LINE", text)
 
-            self.assertFalse(schedules_whole_line(0.10), "10% should not delete the line")
-            self.assertTrue(schedules_whole_line(0.30), "30% should delete the line")
-        finally:
-            doc.close()
+    def test_threshold_applies_sideways_too(self):
+        data = self._two_hidden_lines()
+        with fitz.open("pdf", data) as doc:
+            line = fitz.Rect(doc[0].get_texttrace()[0]["bbox"])
+        for covered, survives in ((0.10, True), (0.30, False)):
+            with self.subTest(covered=covered):
+                doc_id = self.upload(data, "sideways.pdf")
+                out = self.save(doc_id, [{
+                    "page": 0, "text": "NEW",
+                    "rect": {"x0": line.x0 / 600, "y0": line.y0 / 800,
+                             "x1": (line.x0 + line.width * covered) / 600, "y1": line.y1 / 800},
+                }])
+                self.assertEqual("NEIGHBOUR LINE" in self._saved_text(out), survives)
+
+    def test_tightly_spaced_neighbours_survive(self):
+        """Glyph boxes of close lines overlap; clearing one must not take the others."""
+        doc = fitz.open()
+        page = doc.new_page(width=600, height=800)
+        for i, line in enumerate(("FIRST gjpq", "SECOND -._,'", "THIRD Wxyz")):
+            page.insert_text((50, 100 + 10 * i), line, fontsize=12, render_mode=3)
+        data = doc.tobytes()
+        doc.close()
+
+        doc_id = self.upload(data, "tight.pdf")
+        spans = self.client.get(f"/api/hidden/{doc_id}/0").get_json()["spans"]
+        target = next(s for s in spans if "SECOND" in s["text"])
+        # A thin box along the middle of the line, clear of the neighbours' 20%.
+        rect = dict(target["rect"])
+        height = rect["y1"] - rect["y0"]
+        rect["y0"] += height * 0.35
+        rect["y1"] -= height * 0.35
+        text = self._saved_text(self.save(doc_id, [{
+            "page": 0, "rect": rect, "delete_only": True, "text": ""}]))
+        self.assertIn("FIRST gjpq", text)
+        self.assertIn("THIRD Wxyz", text)
+        self.assertNotIn("SECOND", text)
+
+    def test_slanted_hidden_line_goes_entirely(self):
+        """Scans are rarely straight, so OCR layers often sit at a slight angle."""
+        for angle in (2, -3, 30, 90):
+            with self.subTest(angle=angle):
+                doc = fitz.open()
+                page = doc.new_page(width=600, height=800)
+                start = fitz.Point(150, 400)
+                page.insert_text(start, "slanted hidden line of ocr text goes here",
+                                 fontsize=12, render_mode=3,
+                                 morph=(start, fitz.Matrix(angle)))
+                rects = [r for s in page.get_texttrace() for r in A._core_rects(s)]
+                A._clear_invisible_text(page, rects)
+                self.assertEqual(page.get_text("text").strip(), "")
+                doc.close()
+
+    def test_deleted_characters_are_counted_outside_the_box_too(self):
+        doc = fitz.open()
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((50, 100), "Invoice total amount due", fontsize=20, render_mode=3)
+        word = page.search_for("Invoice")[0]
+        data = doc.tobytes()
+        doc.close()
+        doc_id = self.upload(data, "word.pdf")
+        out = self.save(doc_id, [{
+            "page": 0, "text": "Invoice",
+            "rect": {"x0": word.x0 / 600, "y0": word.y0 / 800,
+                     "x1": word.x1 / 600, "y1": word.y1 / 800}}])
+        self.assertEqual(out["chars_removed"], len("Invoicetotalamountdue"))
+
+    def test_plan_reports_whole_lines_and_kept_lines(self):
+        with fitz.open("pdf", self._two_hidden_lines()) as doc:
+            page = doc[0]
+            line = fitz.Rect(page.get_texttrace()[0]["bbox"])
+            part = fitz.Rect(line.x0, line.y0, line.x0 + line.width * 0.4, line.y1)
+            doomed, kept, _ = A._targeted_spans(page, part, [])
+            self.assertEqual([A._span_text(s) for s in doomed], ["NEIGHBOUR LINE"])
+            self.assertTrue(A._sticks_out(doomed[0], part))
+            self.assertFalse(A._sticks_out(doomed[0], line))
+            self.assertEqual(kept, [])
+
+            sliver = fitz.Rect(line.x0, line.y0, line.x0 + line.width * 0.1, line.y1)
+            doomed, kept, _ = A._targeted_spans(page, sliver, [])
+            self.assertEqual(doomed, [])
+            self.assertEqual([A._span_text(s) for s in kept], ["NEIGHBOUR LINE"])
 
     def test_hidden_text_shapes_are_all_recognised(self):
         """Mode 3 is the common case, but zero opacity and white fill also hide text."""
@@ -754,7 +832,15 @@ class TestReplaceExistingText(Base):
         self.assertEqual(res.status_code, 200)
         body = res.get_json()
         self.assertIn("QF-348O-<", body["existing_invisible_text"])
+        self.assertFalse(body["existing_invisible_sticks_out"])
         self.assertEqual(body["existing_visible_text"], "")
+
+        # Half a line boxed: the panel must show all of what will be deleted.
+        half = {**self.BAD_BLOCK, "x1": 0.30}
+        body = self.client.post("/api/ocr", json={
+            "doc_id": doc_id, "page": self.BAD_PAGE, "rect": half, "psm": 6}).get_json()
+        self.assertIn("QF-348O-<", body["existing_invisible_text"])
+        self.assertTrue(body["existing_invisible_sticks_out"])
 
         res = self.client.post("/api/ocr", json={
             "doc_id": doc_id, "page": 0, "rect": self.VISIBLE_AREA, "psm": 6})
@@ -1029,6 +1115,227 @@ class TestTextBuriedUnderImage(Base):
         finally:
             patched.close()
             original.close()
+
+
+class TestNothingElseIsLost(Base):
+    """Deleting hidden text must not take links, bookmarks, layers and so on along."""
+
+    AREA = {"x0": 0.05, "y0": 0.05, "x1": 0.95, "y1": 0.30}
+
+    @staticmethod
+    def _page():
+        doc = fitz.open()
+        return doc, doc.new_page(width=600, height=800)
+
+    @staticmethod
+    def _dark_banner(page):
+        page.draw_rect(fitz.Rect(40, 60, 560, 110), fill=(0.1, 0.1, 0.3))
+        page.insert_text((60, 95), "WHITE TITLE", fontsize=20, color=(1, 1, 1))
+
+    def test_links_and_pending_redactions_survive(self):
+        doc, page = self._page()
+        page.insert_text((60, 120), "see examp1e.com", render_mode=3)
+        page.insert_text((60, 600), "VISIBLE ELSEWHERE")
+        page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(60, 108, 150, 124),
+                          "uri": "https://example.com"})
+        page.add_highlight_annot(fitz.Rect(60, 130, 200, 150))
+        page.add_redact_annot(fitz.Rect(50, 585, 250, 610))   # left pending by someone
+        doc_id = self.upload(doc.tobytes(), "links.pdf")
+        doc.close()
+        out = self.save(doc_id, [{"page": 0, "rect": self.AREA, "text": "see example.com"}])
+        self.assertEqual(out["pages_appearance_guarded"], 0)
+        with fitz.open(out["output_path"]) as saved:
+            page = saved[0]
+            self.assertEqual([k["uri"] for k in page.get_links()], ["https://example.com"])
+            self.assertEqual(sorted(a.type[1] for a in page.annots()), ["Highlight", "Redact"])
+            text = page.get_text("text")
+            self.assertNotIn("examp1e", text)
+            self.assertIn("VISIBLE ELSEWHERE", text)
+
+    def test_white_text_on_a_dark_background_is_visible(self):
+        doc, page = self._page()
+        self._dark_banner(page)
+        page.insert_text((60, 160), "garbage ocr", render_mode=3)
+        page.insert_text((60, 190), "white on white", color=(1, 1, 1))
+        doc_id = self.upload(doc.tobytes(), "white.pdf")
+        doc.close()
+        spans = self.client.get(f"/api/hidden/{doc_id}/0").get_json()["spans"]
+        self.assertEqual({s["text"]: s["kind"] for s in spans},
+                         {"garbage ocr": "invisible", "white on white": "white"})
+        out = self.save(doc_id, [{"page": 0, "rect": self.AREA, "text": "NEW"}])
+        self.assertEqual(out["pages_appearance_guarded"], 0)
+        with fitz.open(out["output_path"]) as saved:
+            text = saved[0].get_text("text")
+        self.assertIn("WHITE TITLE", text)
+        self.assertNotIn("garbage ocr", text)
+        self.assertNotIn("white on white", text)
+
+    def test_refused_deletion_keeps_bookmarks_and_links(self):
+        doc = fitz.open()
+        for _ in range(3):
+            doc.new_page(width=600, height=800).insert_text((60, 95), "REAL WORDS")
+        doc[0].insert_link({"kind": fitz.LINK_GOTO, "page": 1, "to": fitz.Point(0, 0),
+                            "from": fitz.Rect(10, 10, 90, 30)})
+        toc = [[1, "One", 1], [1, "Two", 2], [1, "Three", 3]]
+        doc.set_toc(toc)
+        doc_id = self.upload(doc.tobytes(), "toc.pdf")
+        doc.close()
+        real = A._visible_boxes
+        try:
+            A._visible_boxes = lambda page, buried=frozenset(): []   # force a refusal
+            out = self.save(doc_id, [{"page": 1, "rect": self.AREA, "text": "NEW"}])
+        finally:
+            A._visible_boxes = real
+        self.assertEqual(out["pages_appearance_guarded"], 1)
+        with fitz.open(out["output_path"]) as saved:
+            self.assertEqual(saved.get_toc(), toc)
+            self.assertEqual([k["page"] for k in saved[0].get_links()], [1])
+            self.assertIn("REAL WORDS", saved[1].get_text("text"))
+
+    def test_text_in_a_switched_off_layer_survives(self):
+        doc, page = self._page()
+        layer = doc.add_ocg("Spanish", on=False)
+        page.insert_text((60, 120), "TEXTO EN ESPANOL", oc=layer)
+        page.insert_text((60, 180), "garbage ocr", render_mode=3)
+        doc_id = self.upload(doc.tobytes(), "layers.pdf")
+        doc.close()
+        out = self.save(doc_id, [{"page": 0, "rect": self.AREA, "text": "NEW"}])
+        with fitz.open(out["output_path"]) as saved:
+            self.assertNotIn("garbage ocr", saved[0].get_text("text"))
+            A._switch_layers_on(saved)
+            data = saved.tobytes()
+        with fitz.open("pdf", data) as everything:
+            self.assertIn("TEXTO EN ESPANOL", everything[0].get_text("text"))
+
+    def test_burial_is_judged_correctly_on_rotated_pages(self):
+        png = io.BytesIO()
+        Image.new("RGB", (340, 120), (225, 225, 217)).save(png, "PNG")
+        for rotation in (0, 90, 180, 270):
+            with self.subTest(rotation=rotation):
+                doc = fitz.open()
+                page = doc.new_page(width=400, height=600)
+                page.insert_text((40, 90), "BURIED LINE", fontsize=12)
+                page.insert_image(fitz.Rect(30, 50, 370, 170), stream=png.getvalue())
+                page.insert_text((40, 150), "VISIBLE CAPTION", fontsize=12)
+                page.set_rotation(rotation)
+                doc_id = self.upload(doc.tobytes(), "buried.pdf")
+                doc.close()
+                spans = self.client.get(f"/api/hidden/{doc_id}/0").get_json()["spans"]
+                self.assertEqual([s["text"] for s in spans], ["BURIED LINE"])
+                out = self.save(doc_id, [{
+                    "page": 0, "rect": {"x0": 0, "y0": 0, "x1": 1, "y1": 1}, "text": "NEW"}])
+                self.assertEqual(out["pages_appearance_guarded"], 0)
+                with fitz.open(out["output_path"]) as saved:
+                    text = saved[0].get_text("text")
+                self.assertIn("VISIBLE CAPTION", text)
+                self.assertNotIn("BURIED LINE", text)
+
+
+class TestWrittenText(Base):
+    def test_text_reads_left_to_right_on_rotated_pages(self):
+        """Text must fill the box and run the way the reader sees the page."""
+        for rotation in (0, 90, 180, 270):
+            with self.subTest(rotation=rotation):
+                doc = fitz.open()
+                page = doc.new_page(width=600, height=800)
+                page.set_rotation(rotation)
+                w, h = page.rect.width, page.rect.height
+                doc_id = self.upload(doc.tobytes(), "direction.pdf")
+                doc.close()
+                out = self.save(doc_id, [{
+                    "page": 0, "text": "The quick brown fox jumps over the dog\nsecond line",
+                    "rect": {"x0": 50 / w, "y0": 100 / h, "x1": 450 / w, "y1": 140 / h}}])
+                with fitz.open(out["output_path"]) as saved:
+                    page = saved[0]
+                    turn = page.rotation_matrix
+                    lines = [ln for b in page.get_text("dict")["blocks"] for ln in b["lines"]]
+                    self.assertEqual(len(lines), 2)
+                    boxes = []
+                    for line in lines:
+                        dx, dy = line["dir"]
+                        self.assertAlmostEqual(dx * turn.a + dy * turn.c, 1, places=3)
+                        self.assertAlmostEqual(dx * turn.b + dy * turn.d, 0, places=3)
+                        boxes.append((fitz.Rect(line["bbox"]) * turn).normalize())
+                    self.assertAlmostEqual(boxes[0].x0, 50, delta=2)
+                    self.assertGreater(boxes[0].width, 300)
+                    self.assertLess(boxes[0].y0, boxes[1].y0, "first line goes on top")
+                    for box in boxes:
+                        self.assertIn(box, fitz.Rect(45, 92, 455, 148))
+
+    def test_every_cp1252_character_survives(self):
+        doc = fitz.open()
+        doc.new_page()
+        doc_id = self.upload(doc.tobytes(), "euro.pdf")
+        doc.close()
+        text = "Price €50 œuvre Šimon Žižek ™ • ‰ ƒ ñ é ü ß"
+        out = self.save(doc_id, [{
+            "page": 0, "text": text, "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.9, "y1": 0.2}}])
+        self.assertEqual(out["unsupported_chars"], [])
+        with fitz.open(out["output_path"]) as saved:
+            self.assertEqual(saved[0].get_text("text").strip(), text)
+
+
+class TestErrors(Base):
+    RECT = {"x0": 0.1, "y0": 0.1, "x1": 0.5, "y1": 0.2}
+
+    def _upload_error(self, data: bytes, name: str = "x.pdf") -> str:
+        before = set(A.WORK_DIR.iterdir())
+        res = self.client.post("/api/upload", data={"pdf": (io.BytesIO(data), name)},
+                               content_type="multipart/form-data")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(set(A.WORK_DIR.iterdir()), before, "nothing left behind")
+        return res.get_json()["message"]
+
+    def test_rejected_uploads_say_why(self):
+        png = io.BytesIO()
+        Image.new("RGB", (50, 50)).save(png, "PNG")
+        with self.assertLogs(A.app.logger, "ERROR"):
+            self.assertIn("damaged", self._upload_error(b"nope"))
+        self.assertIn("not really a PDF", self._upload_error(png.getvalue()))
+        doc = fitz.open()
+        doc.new_page()
+        aes = fitz.PDF_ENCRYPT_AES_256
+        locked = doc.tobytes(encryption=aes, user_pw="u", owner_pw="o")
+        restricted = doc.tobytes(encryption=aes, owner_pw="o",
+                                 permissions=fitz.PDF_PERM_PRINT)
+        doc.close()
+        self.assertEqual(self._upload_error(locked),
+                         "password-protected PDFs are not supported")
+        self.assertIn("encrypted", self._upload_error(restricted))
+
+    def test_malformed_requests_are_rejected_with_a_reason(self):
+        doc_id = self.upload(SAMPLE.read_bytes())
+        good = {"page": 0, "rect": self.RECT, "text": "x"}
+        for body in ([1], {"doc_id": 5, "boxes": [good]},
+                     {"doc_id": doc_id, "boxes": ["x"]},
+                     {"doc_id": doc_id, "boxes": [{**good, "page": None}]},
+                     {"doc_id": doc_id, "boxes": [{**good, "text": 5}]},
+                     {"doc_id": doc_id, "boxes": [{**good, "rect": "x"}]},
+                     {"doc_id": doc_id, "boxes": [
+                         {**good, "rect": {**self.RECT, "x0": float("nan")}}]}):
+            with self.subTest(body=str(body)[-60:]):
+                res = self.client.post("/api/save", json=body)
+                self.assertEqual(res.status_code, 400)
+                self.assertTrue(res.get_json()["message"])
+        res = self.client.post("/api/ocr", json={"doc_id": doc_id, "page": "abc"})
+        self.assertEqual(res.status_code, 400)
+
+    def test_one_tiny_box_does_not_block_the_others(self):
+        doc_id = self.upload(SAMPLE.read_bytes())
+        out = self.save(doc_id, [
+            {"page": 0, "rect": self.RECT, "text": "GOOD ONE"},
+            {"page": 0, "rect": {"x0": 1, "y0": 0.1, "x1": 1, "y1": 0.2}, "text": "BAD ONE"}])
+        self.assertEqual((out["boxes_applied"], out["boxes_too_small"]), (1, 1))
+
+    def test_very_long_filename(self):
+        for stem in ("a" * 245, "\u00e9" * 120):
+            doc_id = self.upload(SAMPLE.read_bytes(), stem + ".pdf")
+            out = self.save(doc_id, [{"page": 0, "rect": self.RECT, "text": "x"}])
+            self.assertTrue(Path(out["output_path"]).exists())
+            self.assertEqual(self.client.get(out["download_url"]).status_code, 200)
+
+    def test_unknown_static_file_is_a_plain_404(self):
+        self.assertEqual(self.client.get("/static/nope.js").status_code, 404)
 
 
 class TestDeleteOnlyBoxes(Base):
@@ -1396,8 +1703,8 @@ class TestBlanketRectSparesNeighbours(Base):
         # Cover the target fully, then reach ~10% into the neighbour's height.
         cut = neighbour.y0 + neighbour.height * 0.1
         norm = _norm(doc[0], fitz.Rect(30, 85, 380, cut))
-        coverage = ((fitz.Rect(30, 85, 380, cut) & neighbour).get_area()
-                    / neighbour.get_area())
+        coverage = (A._area(fitz.Rect(30, 85, 380, cut) & neighbour)
+                    / A._area(neighbour))
         doc.close()
         self.assertLess(coverage, A.COVERAGE_TO_DELETE,
                         "the neighbour must be below the delete threshold")
@@ -1567,14 +1874,14 @@ class TestClearablePromiseMatchesSave(Base):
         self.assertIn("BARELY", invisible,
                       "the span does intersect, hence the old promise")
 
-        rects, _ = A._clearable_rects(page, sel, A._visible_boxes(page))
-        self.assertNotIn("BARELY", A._hidden_text_in(page, rects),
-                         "but nothing of it would actually be deleted")
+        doomed, kept, _ = A._targeted_spans(page, sel, A._visible_boxes(page))
+        self.assertEqual(doomed, [], "but nothing of it would actually be deleted")
+        self.assertIn("BARELY", " ".join(map(A._span_text, kept)))
         doc.close()
 
 
 class TestErrorsAreJson(Base):
-    def test_abort_bodies_are_json_with_a_description(self):
+    def test_abort_bodies_are_json_with_a_message(self):
         res = self.client.post(
             "/api/upload",
             data={"pdf": (io.BytesIO(b"not a pdf"), "x.pdf")},
@@ -1584,8 +1891,8 @@ class TestErrorsAreJson(Base):
         self.assertEqual(res.headers["Content-Type"].split(";")[0],
                          "application/json")
         body = res.get_json()
-        self.assertTrue(body.get("description"),
-                        "the frontend reads `description` for its banner")
+        self.assertTrue(body.get("message"),
+                        "the frontend reads `message` for its banner")
 
     def test_not_found_is_json_too(self):
         res = self.client.get("/api/page/" + "a" * 32 + "/0.png")

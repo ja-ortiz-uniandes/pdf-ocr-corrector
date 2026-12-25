@@ -19,6 +19,8 @@ const el = {
   lang: $('lang'), psm: $('psm'), ocrdpi: $('ocrdpi'),
   binarize: $('binarize'), invert: $('invert'), replace: $('replace'),
   tessinfo: $('tessinfo'), boxlist: $('boxlist'), status: $('status'),
+  updatebar: $('updatebar'), updatemsg: $('updatemsg'), updatenow: $('updatenow'),
+  updatelater: $('updatelater'), updatenotes: $('updatenotes'),
 };
 
 const RENDER_DPI = 150;
@@ -33,6 +35,11 @@ const state = {
   nextId: 1,
   tesseract: null,
   saved: true,
+  saving: false,
+  update: null,       // the newer version on offer, from /api/update
+  updating: false,
+  boot: null,         // changes when the app restarts
+  revision: 0,        // goes up with every edit, so a save can tell if it is outdated
   hidden: [],         // hidden text objects on the current page, from /api/hidden
   hiddenPage: null,   // which page state.hidden belongs to
   hiddenDoc: null,    // which document state.hidden belongs to
@@ -64,14 +71,26 @@ function escapeHtml(s) {
   ));
 }
 
+/* Call after every change to the regions. */
+function touch() {
+  state.revision++;
+  state.saved = false;
+}
+
+/* Take the caret out of whatever field has it. Outlines and boxes are not
+   focusable, so clicking one would otherwise leave Delete acting on that field. */
+function leaveField() {
+  const active = document.activeElement;
+  if (active && active !== document.body) active.blur();
+}
+
 async function api(path, opts) {
   const res = await fetch(path, opts);
   const ctype = res.headers.get('content-type') || '';
   let body = null;
   if (ctype.includes('application/json')) body = await res.json();
   if (!res.ok) {
-    const msg = (body && (body.message || body.error))
-      || (body && body.description) || res.statusText || ('HTTP ' + res.status);
+    const msg = (body && (body.message || body.error)) || res.statusText || ('HTTP ' + res.status);
     throw new Error(msg);
   }
   return body;
@@ -83,6 +102,7 @@ async function api(path, opts) {
   try {
     const h = await api('/api/health');
     state.tesseract = h.tesseract;
+    state.boot = h.boot;
     if (h.tesseract.available) {
       el.tessinfo.textContent = `Tesseract ${h.tesseract.version} - ${h.tesseract.langs.length} language(s)`;
       const langs = h.tesseract.langs.length ? h.tesseract.langs : ['eng'];
@@ -92,17 +112,94 @@ async function api(path, opts) {
     } else {
       el.tessinfo.textContent = 'Tesseract not found';
       el.lang.innerHTML = '<option value="eng">eng</option>';
-      banner('Tesseract is not installed (or not on PATH), so region OCR will fail. '
-        + 'See the README for install steps, then restart the app.', 'err');
-    }
-    if (h.tesseract.available && h.update && h.update.available) {
-      banner(`Update available: ${h.update.latest} (you have v${h.version}). `
-        + `Get it: ${h.update.url}`, 'ok');
+      banner('Tesseract, the program that reads text, was not found, so boxes cannot be read. '
+        + 'Close the app and open it with its start script, which downloads it.', 'err');
     }
   } catch (err) {
     el.tessinfo.textContent = 'health check failed: ' + err.message;
   }
 })();
+
+/* ------------------------------------------------------------------ update */
+
+const UPDATE_POLL_MS = 1000;
+const UPDATE_LIMIT_MS = 20 * 60 * 1000;   // a new Tesseract is a large download
+
+function showUpdate(msg, buttons) {
+  el.updatemsg.textContent = msg;
+  el.updatenow.hidden = !(buttons && state.update.installable);
+  el.updatelater.hidden = !buttons;
+  el.updatebar.hidden = false;
+}
+
+(async function checkUpdate() {
+  if (!el.updatebar) return;
+  try {
+    const u = await api('/api/update');
+    if (!u.available) return;
+    state.update = u;
+    el.updatenotes.href = u.url;
+    showUpdate(u.installable
+      ? `Version ${u.latest} is available. You have ${u.current}.`
+      : `Version ${u.latest} is available. You have ${u.current}. `
+        + 'This copy is managed with git, so update it with git pull.', true);
+  } catch (_) { /* no update to offer */ }
+})();
+
+/* Nothing on the page may be edited meanwhile: the restart would lose it. */
+function setUpdating(on) {
+  state.updating = on;
+  document.querySelectorAll('header, main').forEach((n) => { n.inert = on; });
+}
+
+function reloadPage() { location.reload(); }
+
+async function installUpdate() {
+  if (state.updating) return;
+  if (state.saving) { showUpdate('Wait for the PDF to be saved, then update.', true); return; }
+  if (!state.saved && state.boxes.length
+      && !confirm('The regions you have not saved yet will be lost. Update anyway?')) return;
+  const { latest } = state.update;
+  setUpdating(true);
+  showUpdate(`Downloading version ${latest}…`, false);
+  try {
+    await api('/api/update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version: latest }),
+    });
+  } catch (err) {
+    setUpdating(false);
+    showUpdate(`The update failed: ${err.message}. Your version still works as before.`, true);
+    return;
+  }
+
+  showUpdate('Installing and restarting. This usually takes a few seconds, but can take '
+    + 'several minutes. This page reloads by itself.', false);
+  const giveUp = Date.now() + UPDATE_LIMIT_MS;
+  while (Date.now() < giveUp) {
+    await new Promise((r) => setTimeout(r, UPDATE_POLL_MS));
+    let h;
+    try { h = await api('/api/health'); } catch (_) { continue; }   // still restarting
+    if (h.boot === state.boot) continue;
+    if (h.version === latest) {
+      state.saved = true;      // already agreed to above, so do not ask again
+      reloadPage();
+      return;
+    }
+    state.boot = h.boot;
+    setUpdating(false);
+    showUpdate('The update could not be installed, so you still have the version you had.', true);
+    return;
+  }
+  showUpdate('The app has not come back. Close its window, if there is one, and start it again.',
+    false);
+}
+
+if (el.updatebar) {
+  el.updatenow.addEventListener('click', installUpdate);
+  el.updatelater.addEventListener('click', () => { el.updatebar.hidden = true; });
+}
 
 /* ------------------------------------------------------------------ upload */
 
@@ -136,6 +233,7 @@ async function loadPdf(file) {
     state.boxes = [];
     state.selected = null;
     state.nextId = 1;
+    touch();              // a save still running belongs to the previous document
     state.saved = true;
     state.page = 0;
     // Belongs to the document that was just replaced. Clearing hiddenPage also
@@ -193,6 +291,7 @@ function showPage(n) {
 
 async function loadHidden(pageNo) {
   const docId = state.doc.doc_id;
+  const outdated = () => state.hiddenDoc !== docId || state.hiddenPage !== pageNo;
   state.hiddenPage = pageNo;
   state.hiddenDoc = docId;
 
@@ -207,12 +306,12 @@ async function loadHidden(pageNo) {
   if (cached) return;
 
   try {
-    const out = await api(`/api/hidden/${state.doc.doc_id}/${pageNo}`);
+    const out = await api(`/api/hidden/${docId}/${pageNo}`);
     // Both halves matter: a new upload resets to page 0, so checking the page
     // alone lets a reply about the *previous* document through, and clicking one
     // of its outlines then writes the old file's text at the old file's
     // coordinates into the new file.
-    if (state.hiddenPage !== pageNo || state.hiddenDoc !== docId) return;
+    if (outdated()) return;
     state.hidden = out.spans || [];
     state.untraceable = out.untraceable_chars || 0;
     state.hiddenCache[pageNo] = {
@@ -228,6 +327,7 @@ async function loadHidden(pageNo) {
       status(msg);
     }
   } catch (err) {
+    if (outdated()) return;
     status('could not read hidden text: ' + err.message);
   }
 }
@@ -243,8 +343,7 @@ function drawHidden() {
     d.className = 'hx';
     d.dataset.hidden = i;
     // Grey out ones already claimed by a region, so it is obvious what is queued.
-    if (state.boxes.some((b) => b.page === state.page
-        && b.sourceKey === spanKey(span))) {
+    if (state.boxes.some((b) => b.page === state.page && b.sourceKey === spanKey(span))) {
       d.classList.add('used');
     }
     Object.assign(d.style, {
@@ -287,19 +386,20 @@ function addFromHidden(span) {
     page: state.page,
     rect: span.rect,
     text: span.text,           // prefilled: usually a typo fix, no OCR needed
-    sourceText: span.text,
     sourceKey: spanKey(span),
     busy: false,
     preview: null,
     existingInvisible: span.text,
     existingVisible: '',
+    existingKept: '',
+    sticksOut: false,
     replace: true,             // the point is to get rid of this object
     deleteOnly: false,
     fromHidden: true,
     err: null,
   };
   state.boxes.push(box);
-  state.saved = false;
+  touch();
   state.selected = box.id;
   drawBoxes();
   drawHidden();
@@ -366,6 +466,7 @@ el.overlay.addEventListener('lostpointercapture', endDrag);
 
 el.overlay.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 || !state.doc) return;
+  leaveField();
   if (e.target.closest('.bx')) return;   // clicking an existing box selects it
   endDrag();   // a second pointer must not orphan the first gesture's ghost
   const onHidden = e.target.closest('.hx');
@@ -442,17 +543,17 @@ function addBox(rect, psmOverride) {
     preview: null,
     existingInvisible: '',
     existingVisible: '',
+    existingKept: '',
+    sticksOut: false,
     replace: el.replace.checked,   // per box, seeded from the global setting
     deleteOnly: false,
     fromHidden: false,
-    sourceText: null,
     sourceKey: null,
-    edited: false,
-    ocrText: '',
+    edited: false,             // typed into since the last OCR run started
     err: null,
   };
   state.boxes.push(box);
-  state.saved = false;
+  touch();
   select(box.id);
   drawBoxes();
   renderList();
@@ -461,6 +562,7 @@ function addBox(rect, psmOverride) {
 
 async function runOcr(box, psmOverride) {
   box.busy = true;
+  box.edited = false;
   box.err = null;
   renderList();
   status(`OCR on region #${indexOf(box)}`, true);
@@ -479,22 +581,25 @@ async function runOcr(box, psmOverride) {
         invert: el.invert.checked,
       }),
     });
-    // The field stays editable while OCR runs, so typing can beat the reply.
-    // Overwriting then threw the correction away; the raw result is kept on the
-    // box so "Re-OCR" can still surface it.
-    box.ocrText = out.text || '';
-    if (!box.edited) box.text = box.ocrText;
+    if (!state.boxes.includes(box)) return;   // discarded, or another file was opened
+    // The field stays editable while OCR runs, so typing can beat the reply. What
+    // was typed wins; "Re-OCR" is how to ask for the reading again.
+    const read = out.text || '';
+    if (!box.edited) box.text = read;
+    touch();
     box.preview = out.preview;
     box.existingInvisible = out.existing_invisible_text || '';
     box.existingVisible = out.existing_visible_text || '';
-    box.existingKept = out.existing_invisible_kept || '';
-    if (box.edited && box.ocrText && box.ocrText !== box.text) {
+    box.existingKept = out.existing_kept_text || '';
+    box.sticksOut = !!out.existing_invisible_sticks_out;
+    if (box.edited && read && read !== box.text) {
       status(`region #${indexOf(box)} read, your text kept`);
     } else {
       status(box.text ? `region #${indexOf(box)} read`
         : `region #${indexOf(box)}: nothing found`);
     }
   } catch (err) {
+    if (!state.boxes.includes(box)) return;
     box.err = err.message;
     status('OCR failed');
   } finally {
@@ -505,7 +610,9 @@ async function runOcr(box, psmOverride) {
     renderList();
     // Editing the result is the next step, so put the caret there - unless the
     // user is already typing in another region.
-    if (state.selected === box.id && !typingElsewhere) focusBox(box.id);
+    if (state.selected === box.id && state.boxes.includes(box) && !typingElsewhere) {
+      focusBox(box.id);
+    }
   }
 }
 
@@ -544,7 +651,7 @@ function markDeleteOnly(id) {
   if (!box || box.deleteOnly) return;
   box.deleteOnly = true;
   box.replace = true;
-  state.saved = false;
+  touch();
   renderList();
   status(`region #${indexOf(box)} will be deleted, nothing written`);
 }
@@ -554,7 +661,9 @@ function removeBox(id) {
   if (i < 0) return;
   state.boxes.splice(i, 1);
   if (state.selected === id) state.selected = null;
-  state.saved = state.boxes.length === 0 && state.saved;
+  const nothingToLose = state.boxes.length === 0;
+  touch();
+  state.saved = nothingToLose;
   drawBoxes();
   drawHidden();     // an outline may no longer be claimed
   renderList();
@@ -576,7 +685,11 @@ function drawBoxes() {
     tag.className = 'tag';
     tag.textContent = i + 1;
     d.appendChild(tag);
-    d.addEventListener('pointerdown', (e) => { e.stopPropagation(); select(b.id); });
+    d.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      leaveField();
+      select(b.id);
+    });
     el.overlay.appendChild(d);
   });
 }
@@ -603,7 +716,7 @@ function renderList() {
     el.save.disabled = true;
     return;
   }
-  el.save.disabled = false;
+  el.save.disabled = state.saving;
   el.boxlist.innerHTML = '';
 
   state.boxes.forEach((b, i) => {
@@ -640,7 +753,7 @@ function renderList() {
     only.addEventListener('click', () => {
       b.deleteOnly = !b.deleteOnly;
       b.replace = b.replace || b.deleteOnly;
-      state.saved = false;
+      touch();
       renderList();
     });
 
@@ -671,7 +784,7 @@ function renderList() {
     ta.addEventListener('input', () => {
       b.text = ta.value;
       b.edited = true;   // an OCR reply must not overwrite what was typed here
-      state.saved = false;
+      touch();
     });
     ta.addEventListener('focus', () => { if (!restoringCaret) select(b.id); });
     card.appendChild(ta);
@@ -692,7 +805,7 @@ function renderList() {
         cb.type = 'checkbox';
         cb.checked = b.replace;
         cb.disabled = b.deleteOnly;   // deleting is the entire point of that mode
-        cb.addEventListener('change', () => { b.replace = cb.checked; state.saved = false; });
+        cb.addEventListener('change', () => { b.replace = cb.checked; touch(); });
         chk.append(cb, document.createTextNode(' Delete the old OCR text here'));
         wrap.appendChild(chk);
 
@@ -704,15 +817,23 @@ function renderList() {
             + ' - invisible, so deleting it changes nothing on the page.';
         wrap.appendChild(detail);
         card.appendChild(wrap);
+
+        if (b.sticksOut) {
+          const more = document.createElement('div');
+          more.className = 'note warn';
+          more.textContent = 'This old text continues outside your box, and all of it will be '
+            + 'deleted: "' + trim(b.existingInvisible, 400) + '". To keep the rest searchable, '
+            + 'discard this region and click the purple outline instead: that loads the '
+            + 'whole line for you to correct.';
+          card.appendChild(more);
+        }
       }
       if (b.existingKept) {
-        // Hidden text the selection only clips: the backend leaves it alone, so
-        // the card has to say so rather than implying the checkbox covers it.
         const note = document.createElement('div');
         note.className = 'note';
-        note.textContent = 'Hidden text just outside this region is left as it is: '
-          + trim(b.existingKept, 70)
-          + ' - draw a box over it if it needs correcting too.';
+        note.textContent = 'Old hidden text that is mostly outside your box will be kept: '
+          + trim(b.existingKept, 120)
+          + ' - to replace it, make the box bigger or click its purple outline.';
         card.appendChild(note);
       }
       if (b.existingVisible) {
@@ -765,10 +886,15 @@ el.save.addEventListener('click', async () => {
     }));
 
   if (!boxes.length) {
-    banner('Nothing to save - every region is empty.', 'err');
+    banner(state.boxes.some((b) => b.busy)
+      ? 'Nothing to save yet - wait for the regions to finish being read.'
+      : 'Nothing to save - every region is empty.', 'err');
     return;
   }
-  const empty = state.boxes.length - boxes.length;
+  const reading = state.boxes.filter((b) => b.busy).length;
+  const empty = state.boxes.filter((b) => !b.busy && !b.deleteOnly && !b.text.trim()).length;
+  const revision = state.revision;
+  state.saving = true;
   el.save.disabled = true;
   status('writing PDF', true);
   try {
@@ -781,7 +907,9 @@ el.save.addEventListener('click', async () => {
         replace_existing: el.replace.checked,
       }),
     });
-    state.saved = true;
+    // Anything edited while the save was running is not in the file.
+    const complete = state.revision === revision && !reading;
+    if (complete) state.saved = true;
     let msg = `Saved ${out.boxes_applied} region(s), ${out.lines_written} line(s) of invisible text.`;
     if (out.boxes_deleted_only) {
       msg += ` ${out.boxes_deleted_only} region(s) were delete-only.`;
@@ -798,6 +926,15 @@ el.save.addEventListener('click', async () => {
       msg += ` On ${out.pages_appearance_guarded} page(s) the deletion would have`
         + ' changed how the page looks, so the old text was left in place;'
         + ' your text was still added.';
+    }
+    if (out.boxes_too_small) {
+      msg += ` ${out.boxes_too_small} region(s) were too small to use and were skipped.`;
+    }
+    if (reading) {
+      msg += ` ${reading} region(s) were still being read and may be missing from`
+        + ' the file; save again once they finish.';
+    } else if (!complete) {
+      msg += ' You made changes while saving; save again to include them.';
     }
     if (empty) msg += ` ${empty} empty region(s) skipped.`;
     if (out.unsupported_chars.length) {
@@ -817,16 +954,19 @@ el.save.addEventListener('click', async () => {
     banner('Save failed: ' + err.message, 'err');
     status('save failed');
   } finally {
-    el.save.disabled = false;
+    state.saving = false;
+    el.save.disabled = !state.boxes.length;
   }
 });
 
 /* ------------------------------------------------------------------ keys */
 
 document.addEventListener('keydown', (e) => {
-  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+  // Tick boxes do not take text, so shortcuts keep working after clicking one.
+  const typing = document.activeElement.matches(
+    'textarea, select, input:not([type="checkbox"])');
   if (typing) return;
-  if (!state.doc) return;
+  if (!state.doc || state.updating) return;
 
   if (e.key === 'Delete' || e.key === 'Backspace') {
     if (state.selected == null) return;

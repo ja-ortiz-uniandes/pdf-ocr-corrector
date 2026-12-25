@@ -13,10 +13,10 @@ import argparse
 import sys
 from pathlib import Path
 
-import fitz
+import pymupdf as fitz
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from app import _confirm_buried, _hidden_kind, _image_rects  # noqa: E402
+from app import _confirm_buried, _image_rects, _proven_kind  # noqa: E402
 
 
 def dump_modes(doc: fitz.Document, page_no: int | None, source: Path) -> None:
@@ -38,9 +38,7 @@ def dump_modes(doc: fitz.Document, page_no: int | None, source: Path) -> None:
             text = "".join(chr(c[0]) for c in span["chars"]).strip()
             if not text:
                 continue
-            kind = _hidden_kind(span)
-            if kind is None and span.get("seqno") in buried:
-                kind = "behind image"
+            kind = _proven_kind(span, buried)
             label = f"HIDDEN[{kind}]" if kind else "visible"
             box = tuple(round(v) for v in span["bbox"])
             print(f"  {label:<22} mode={span['type']} opacity={span['opacity']} "

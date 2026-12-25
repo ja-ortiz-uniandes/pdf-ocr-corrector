@@ -16,48 +16,32 @@ the page cannot lose a word you can see.
 
 The original PDF is never modified — you always get a new file.
 
-Nothing is uploaded anywhere. The server binds to `127.0.0.1` only, and your
-PDFs stay in the local `work/` folder (which is git-ignored).
+Nothing is uploaded anywhere. The server binds to `127.0.0.1` unless you change that
+yourself with `PDFOCR_HOST`, and your PDFs stay in the local `work/` folder (which is git-ignored).
+The only thing the app goes online for is itself: its first-time setup, and asking GitHub
+whether there is a newer version.
 
 ---
 
-## 1. Prerequisites
+## 1. What you need
 
-Two things must be installed on your machine.
+Just this folder and, the first time, an internet connection. You do not have to
+install anything yourself.
 
-### Python 3.10 or newer
+The first launch downloads Python, Tesseract (the program that reads text from images,
+with all its languages) and a few Python packages into a `.runtime` folder inside this
+one. That is about 300 MB to download and 850 MB on disk. After that the app works
+offline. Nothing is installed anywhere else, so deleting this folder removes everything.
 
-- **Windows:** [python.org/downloads](https://www.python.org/downloads/) — during
-  setup tick **"Add python.exe to PATH"**.
-  Or: `winget install Python.Python.3.13`
-- **macOS:** `brew install python` (or the python.org installer)
-- **Debian/Ubuntu:** `sudo apt install python3 python3-venv`
+Works on Windows 10 or newer (64-bit), macOS, and Linux.
 
-### Tesseract OCR
+On Windows there is also a version with everything already inside: download
+`pdf-ocr-corrector-windows-portable.zip` from the
+[latest release](https://github.com/ja-ortiz-uniandes/pdf-ocr-corrector/releases/latest),
+extract it and run `pdf-ocr-corrector.exe`. It reads English and Spanish only.
 
-This is a separate program, not a Python package.
-
-- **Windows:** `winget install UB-Mannheim.TesseractOCR`
-  (installs to `C:\Program Files\Tesseract-OCR`, which this app finds
-  automatically even if it is not on your PATH)
-- **macOS:** `brew install tesseract`
-- **Debian/Ubuntu:** `sudo apt install tesseract-ocr`
-
-Extra languages: on Windows tick them in the installer's *Additional language
-data* section; on macOS `brew install tesseract-lang`; on Ubuntu
-`sudo apt install tesseract-ocr-spa` (swap `spa` for the language you need).
-
-If Tesseract lives somewhere unusual, point the app at it:
-
-```
-# Windows (PowerShell)
-$env:TESSERACT_CMD = "D:\tools\Tesseract-OCR\tesseract.exe"
-# macOS / Linux
-export TESSERACT_CMD=/opt/local/bin/tesseract
-```
-
-Python packages (`flask`, `pymupdf`, `pytesseract`, `pillow`) are installed
-automatically on first launch — you do not need to install them yourself.
+To use your own Tesseract instead, set `TESSERACT_CMD` to its full path before
+launching.
 
 ---
 
@@ -69,8 +53,8 @@ Double-click **`start.bat`**.
 
 ### macOS
 
-Double-click **`start.command`**. The very first time, make the scripts
-executable (once, in Terminal):
+Double-click **`start.command`**. If macOS says it cannot be opened because of access
+privileges, run this once in Terminal, inside this folder:
 
 ```
 chmod +x start.command start.sh
@@ -86,15 +70,25 @@ chmod +x start.sh
 ./start.sh
 ```
 
-On the first run the script creates a `.venv` folder and installs the Python
-dependencies (about a minute). Every later run skips straight to starting the
-server. Then it starts the app and opens your browser at
-`http://127.0.0.1:8765` automatically.
+The first launch takes a few minutes while it downloads what it needs. Every later one
+starts right away and opens your browser at `http://127.0.0.1:8765`.
 
 To stop the app: press `Ctrl+C` in the console window, or just close it.
 
 > If port 8765 is busy the app picks the next free port and prints the real URL
 > in the console.
+
+### Updating
+
+When a new version is out, a green bar appears at the top of the page. **Update now**
+downloads it, swaps it in, restarts the app and reloads the page, all in the same tab.
+**Later** hides the bar until you next open the app. Save your work first: regions you have
+not saved are lost in the restart, and the app asks before that happens.
+
+Your documents in `work/` are kept. If anything goes wrong while the new version is being
+downloaded or put in place, you keep the version you had. Changes you made to the app's own
+files are overwritten. A copy made with `git clone` only gets the message, and is updated
+with `git pull`.
 
 ---
 
@@ -140,7 +134,7 @@ To stop the app: press `Ctrl+C` in the console window, or just close it.
 
 | Setting | What it does |
 | --- | --- |
-| **Language** | Tesseract language pack. Only installed packs are listed. |
+| **Language** | Language of the text, as a Tesseract code (`eng` English, `spa` Spanish, `fra` French). |
 | **Layout** | Tesseract page-segmentation mode. Match it to your selection: *Single word*, *Single line*, *Block of text*, *Column of lines*, *Sparse text*. Wrong mode is the most common cause of bad output — if a one-line box reads as gibberish, try *Single line* or *Raw line* and hit **Re-OCR**. |
 | **OCR DPI** | Resolution the crop is re-rendered at before OCR. 400 suits most scans; 600–900 helps tiny print but is slower. |
 | **B/W** | Otsu black-and-white threshold. Helps faded or uneven scans, hurts anti-aliased text. |
@@ -167,9 +161,16 @@ Per region the panel shows what it found:
 - *"Wrong OCR text hidden here: … — invisible, so deleting it changes nothing on
   the page"*, with a **Delete the old OCR text here** checkbox (seeded from the
   global setting) if you want to keep it after all.
+- *"This old text continues outside your box, and all of it will be deleted"* - your
+  box covers part of a longer hidden line. The full line is shown. To keep the rest
+  searchable, click its purple outline instead and correct the whole line.
+- *"Old hidden text that is mostly outside your box will be kept"* - too little of that
+  line is in your box for it to be deleted.
 - *"This area also has visible text, which is always kept: …"* — an FYI. If that
   visible text is already correct, the region probably needs no correction at all,
   since adding your text on top would just create a second copy for searches.
+
+Links, comments, bookmarks and text in switched-off PDF layers are left alone too.
 
 Three details worth knowing:
 
@@ -181,10 +182,9 @@ Three details worth knowing:
   taking the ink with it, so it is kept and counted in the save banner as *"N
   hidden line(s) were kept because visible text overlaps them"*. Rare outside
   watermarked or double-layered files.
-- As a last check, each touched page is **rendered before and after** the
-  deletion. If anything visible changed, the deletion is thrown away, the page is
-  restored exactly as it was, and the banner says so — your correction is still
-  added. So "the page cannot lose visible words" is enforced, not just intended.
+- As a last check, each deletion is **tried on a throwaway copy first** and the page
+  rendered before and after. If anything visible changed, nothing is deleted from
+  that page and the banner says so; your correction is still added. So "the page cannot lose visible words" is enforced, not just intended.
 
 ### Working straight from the outlines
 
@@ -212,9 +212,9 @@ file uses:
 
 ```
 # Windows
-.venv\Scripts\python check_pdf_text.py "path\to\file.pdf" --modes --page 1
+.runtime\env\python check_pdf_text.py "path\to\file.pdf" --modes --page 1
 # macOS / Linux
-.venv/bin/python check_pdf_text.py "path/to/file.pdf" --modes --page 1
+.runtime/env/bin/python check_pdf_text.py "path/to/file.pdf" --modes --page 1
 ```
 
 That lists every text span with its render mode and whether the app treats it as
@@ -224,7 +224,7 @@ hidden or visible. Handled shapes:
 | --- | --- | --- |
 | render mode 3 | `HIDDEN[invisible]` | yes — the standard OCR layer |
 | zero opacity | `HIDDEN[transparent]` | yes |
-| white fill | `HIDDEN[white]` | yes — what older OCR tools used |
+| white fill | `HIDDEN[white]` | yes, what older OCR tools used. White text on a dark background shows as `visible` and is kept |
 | painted before the scan image | `HIDDEN[behind image]` — ordinary black text that the picture covers | yes |
 | clip-only (mode 7) | not listed at all; the tool prints a NOTE about untraceable characters | yes, via the selection rectangle, but only where the area has no visible text |
 
@@ -250,13 +250,14 @@ normalised and unsharp-masked before OCR.
   selection highlights will line up well. A box far larger than its text still
   works for search — the invisible glyphs are just bigger than the visible ink.
 - **Character set.** The invisible layer uses base-14 Helvetica (cp1252), so
-  Western European accents (`á é í ó ú ñ ü ç`) work fine. Characters outside it
+  Western European accents (`á é í ó ú ñ ü ç`) and symbols such as `€ œ ™` work fine. Characters outside it
   (e.g. CJK, Greek, Cyrillic) are replaced with `?` and the app tells you which
   ones after saving.
-- Encrypted / password-protected PDFs are rejected.
+- Encrypted PDFs are rejected: those that need a password, and those that open without
+  one but restrict copying or editing.
 - Rotated pages (`/Rotate 90/180/270`) are handled: your box is interpreted
-  against the image you drew it on, and the page's rotation is preserved in the
-  output. `test_app.py` checks this against the position of a known block in the
+  against the image you drew it on, the text runs the way you read the page, and the
+  page's rotation is preserved in the output. `test_app.py` checks this against the position of a known block in the
   rendered pixels, at all four rotations.
 
 ---
@@ -269,9 +270,9 @@ image with no text behind it:
 
 ```
 # Windows
-.venv\Scripts\python make_sample.py
+.runtime\env\python make_sample.py
 # macOS / Linux
-.venv/bin/python make_sample.py
+.runtime/env/bin/python make_sample.py
 ```
 
 That writes `samples/sample_missing_ocr.pdf` — four pages:
@@ -280,16 +281,17 @@ That writes `samples/sample_missing_ocr.pdf` — four pages:
   with no text behind it. Tests the "missing text" case.
 - **Page 3**: the same, except the grey block *already* has an invisible text
   layer with the wrong characters (`5amp1e 1D ........ QF-348O-<`). Tests the
-  "wrong text" case — box it, OCR it, save with **Replace text** on, and the
-  garbled text is gone rather than duplicated.
+  "wrong text" case: box it, OCR it, save with **Delete old OCR text in the box**
+  on, and the garbled text is gone rather than duplicated.
+- **Page 4**: the wrong text is ordinary black text hidden *behind* the image.
 
 Open it in the app, draw a box over a grey block, and save. Then confirm the new text is really in the file:
 
 ```
 # Windows
-.venv\Scripts\python check_pdf_text.py "work\<id>\output\sample_missing_ocr_ocr-fixed.pdf" --find "QF-2291-B"
+.runtime\env\python check_pdf_text.py "work\<id>\output\sample_missing_ocr_ocr-fixed.pdf" --find "QF-2291-B"
 # macOS / Linux
-.venv/bin/python check_pdf_text.py "work/<id>/output/sample_missing_ocr_ocr-fixed.pdf" --find "QF-2291-B"
+.runtime/env/bin/python check_pdf_text.py "work/<id>/output/sample_missing_ocr_ocr-fixed.pdf" --find "QF-2291-B"
 ```
 
 Any PDF works too — no sample required. A good check with a real file: open the
@@ -300,23 +302,26 @@ unfindable, and confirm the page still looks unchanged.
 
 ```
 # Windows
-.venv\Scripts\python -m unittest test_app
+.runtime\env\python -m unittest test_app test_updater
 # macOS / Linux
-.venv/bin/python -m unittest test_app
+.runtime/env/bin/python -m unittest test_app test_updater
 ```
 
-63 tests covering the parts that can fail silently: text lands inside the box you
+`test_app.py` covers the parts that can fail silently: text lands inside the box you
 drew, it is written in invisible render mode, the rendered page stays
 byte-identical to the original, the source file is never modified, deleting a
 hidden OCR layer removes it without changing a pixel, a partly covered hidden line
 goes whole while a barely clipped one is left alone (both sides of the 20%
 threshold), mode 3 / zero-opacity / white-fill / clip-only layers are all handled,
 **visible text survives even a whole-page selection**, hidden lines overlapping
-visible ink are protected, the appearance guard refuses a deletion that would
-have changed the render, boxes on `/Rotate 90/180/270` pages land where you drew
+visible ink are protected, the appearance guard refuses a deletion that would have
+changed the render, links, bookmarks and switched-off layers survive, boxes on `/Rotate 90/180/270` pages land where you drew
 them (checked against rendered pixels, not against another PyMuPDF call), accents
 survive and unsupported characters are reported, and the API rejects bad input. The
 OCR tests skip themselves if Tesseract is missing.
+
+`test_updater.py` runs updates against a stand-in for GitHub, including damaged and
+interrupted ones, and checks that a failed update changes nothing.
 
 There is also an **optional** frontend test suite. It needs Node.js, which the
 app itself does not:
@@ -331,7 +336,8 @@ It drives the real `static/app.js` in jsdom with a stubbed backend and checks
 that the editable text field stays focused while you type, that a region
 finishing OCR does not steal the caret from another, that clicking a hidden-text
 outline picks that text up without running OCR while a drag starting on the same
-outline still draws a box, and that Save sends your edits rather than Tesseract's
+outline still draws a box, that late answers from the server cannot overwrite or
+mislabel your work, and that Save sends your edits rather than Tesseract's
 guess.
 
 ---
@@ -340,14 +346,14 @@ guess.
 
 | Symptom | Fix |
 | --- | --- |
-| Red banner: *Tesseract is not installed* | Install Tesseract (section 1), then restart the app. The console prints the path it found on startup. |
-| `[ERROR] Python was not found on PATH` | Reinstall Python with the "Add to PATH" option, or run `python -m venv .venv` yourself once. |
-| Dependency install failed / broken venv | Delete the `.venv` folder and run the start script again. |
+| Red banner: *Tesseract ... was not found* | Close the app and open it with the start script, not with `python app.py`. |
+| Setup failed or was interrupted | Check your internet connection and run the start script again. If it keeps failing, delete the `.runtime` folder first. |
 | OCR returns nothing for a box | Try a different **Layout** mode, raise **OCR DPI**, or tick **B/W**. Very small boxes read better as *Single word* / *Single line*. |
 | Text embedded but selection sits too high or low | Redraw the box to hug the text block more tightly; the layer is fitted to the box, not to the ink. |
 | Old wrong text still there after saving | The region's **Delete the old OCR text here** box was unticked, or your box overlapped less than ~20% of the hidden line. Redraw it larger, and see *"If deleting the old text seems to do nothing"* above. |
 | Banner mentions protected lines | Those hidden lines overlap visible ink, so removing them would have erased visible words. Nothing to fix — the visible text is authoritative there. |
-| Banner says the deletion "would have changed how the page looks" | The appearance guard tried the deletion on a copy first, saw the page change, and left the page alone. Usually means the text you boxed is actually drawn on the page, so it should not be deleted anyway. |
+| Banner says the deletion "would have changed how the page looks" | The appearance guard rejected it, so the page kept its old text. Usually means the text you boxed is actually drawn on the page, so it should not be deleted anyway. |
+| The update bar says the update failed | You still have the version you had, and it works as before. Try again later, or download the new version from the *What's new* link. |
 | Browser did not open | Open the URL printed in the console manually. Set `PDFOCR_NO_BROWSER=1` to disable auto-open. |
 | Want a different port | `PDFOCR_PORT=9000` before launching. |
 
@@ -364,12 +370,14 @@ that folder is always safe.
 | `static/index.html`, `static/app.js`, `static/style.css` | Frontend — box drawing, editing panel, no external libraries |
 | `make_sample.py` | Builds the test PDF with deliberate OCR gaps |
 | `check_pdf_text.py` | Dumps / searches a PDF's text layer to verify results |
-| `test_app.py` | Backend test suite (`python -m unittest test_app`) |
+| `test_app.py`, `test_updater.py` | Backend test suites |
 | `tests/ui/` | Optional jsdom tests for the frontend (needs Node.js) |
 | `start.bat`, `start.sh`, `start.command` | One-click setup + launch |
-| `requirements.txt` | Python dependencies |
+| `updater.py` | The **Update now** button: fetches a new release and swaps it in |
+| `environment.yml` | Programs the first launch downloads (Python, Tesseract) |
+| `requirements.txt` | Python packages the first launch downloads |
 | `VERSION` | Current version; `.github/workflows/release.yml` publishes a GitHub Release when a matching `vX.Y.Z` tag is pushed |
-| `TODO.md`, `.agerecipients` | Maintainer's task list — encrypted at rest with [git-age](https://github.com/prskr/git-age), so `TODO.md` looks like ciphertext unless you have the private key; not needed to run or contribute to the app itself |
+| `TODO.md`, `.agerecipients` | Maintainer's task list, encrypted with [git-age](https://github.com/prskr/git-age), so `TODO.md` is unreadable without the private key; not needed to run or contribute to the app itself |
 
 Built with [PyMuPDF](https://pymupdf.readthedocs.io/) (rendering + text
 insertion), [pytesseract](https://github.com/madmaze/pytesseract) +

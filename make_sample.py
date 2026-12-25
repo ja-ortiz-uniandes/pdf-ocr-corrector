@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import fitz
+import pymupdf as fitz
 
 OUT = Path(__file__).resolve().parent / "samples" / "sample_missing_ocr.pdf"
 
@@ -52,7 +52,7 @@ PAGES = [
         "text_layer": [
             "Page 3 carries a BAD OCR layer: the grey block below already has",
             "invisible text behind it, but the characters are wrong. Select it",
-            "and save with 'Replace text' on to throw the bad text away.",
+            "and save with 'Delete old OCR text' on to throw the bad text away.",
         ],
         "image_only": [
             "STATION 22 - OUTFLOW READINGS",
